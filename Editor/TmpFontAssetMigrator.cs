@@ -59,6 +59,7 @@ public class TmpFontAssetMigrator : EditorWindow
     bool matchTextSize = true;
     bool fitBounds = true;
     bool keepReference;
+    bool fitWidth = true;
     const string RefPrefix = "[OLD] ";
     bool applyUnderlay;
     Material underlayReference;
@@ -101,6 +102,14 @@ public class TmpFontAssetMigrator : EditorWindow
             "Measures each text's rendered bounds with the old font, then after migrating fine-tunes font size " +
             "and shifts the text's margins so the letter shapes match. Measures the text saved in the prefab/scene. " +
             "Skips empty and auto-size text. Leaves the RectTransform alone."), fitBounds);
+        if (fitBounds)
+        {
+            EditorGUI.indentLevel++;
+            fitWidth = EditorGUILayout.Toggle(new GUIContent("Fit width with character spacing",
+                "Adjusts Character Spacing so the text is as wide as it was. Bold and regular letters have " +
+                "different widths, so matching height alone leaves the text narrower or wider."), fitWidth);
+            EditorGUI.indentLevel--;
+        }
         keepReference = EditorGUILayout.Toggle(new GUIContent("Leave old copy (selected objects)",
             "Migrate selected objects also leaves a faded red copy of each text with the old font behind it, " +
             "so you can compare. Copies are never saved. Remove them with 'Remove old copies'."), keepReference);
@@ -634,6 +643,7 @@ public class TmpFontAssetMigrator : EditorWindow
         // Repeat a few times: each pass fixes height with font size, then center with margins.
         // One pass can leave a little error (rounding, alignment rules), so keep going until it's within 0.5%.
         float startSize = t.fontSize;
+        float startSpacing = t.characterSpacing;
         Vector4 startMargin = t.margin;
         bool linesChanged = false;
         for (int pass = 0; pass < 5; pass++)
@@ -653,6 +663,24 @@ public class TmpFontAssetMigrator : EditorWindow
             }
             else linesChanged = true;
 
+            // Width -> character spacing. TMP adds characterSpacing * fontSize / 100 between each pair of
+            // characters (x0.1 for 3D TextMeshPro), so spread the width difference over the gaps on the widest line.
+            if (fitWidth && after.lines == before.lines)
+            {
+                float dw = before.bounds.size.x - after.bounds.size.x;
+                int gaps = 0;
+                for (int l = 0; l < t.textInfo.lineCount; l++) gaps = Mathf.Max(gaps, t.textInfo.lineInfo[l].characterCount - 1);
+                float emScale = t.fontSize * 0.01f * (t is TextMeshPro ? 0.1f : 1f);
+                if (gaps > 0 && emScale > 0 && Mathf.Abs(dw) > h * 0.005f)
+                {
+                    float oldSpacing = t.characterSpacing;
+                    t.characterSpacing += dw / gaps / emScale;
+                    var trial = MeasureText(t);
+                    if (trial.lines != before.lines) { t.characterSpacing = oldSpacing; after = MeasureText(t); } // would rewrap
+                    else { after = trial; changed = true; }
+                }
+            }
+
             // Center -> margins. Moving both margins of an axis by the same amount shifts the text area
             // without resizing it, so this works for any alignment.
             Vector3 d = before.bounds.center - after.bounds.center;
@@ -669,6 +697,7 @@ public class TmpFontAssetMigrator : EditorWindow
             if (!changed) break;
         }
         if (!Mathf.Approximately(startSize, t.fontSize)) did.Add($"font size {startSize:0.##} -> {t.fontSize:0.##}");
+        if (!Mathf.Approximately(startSpacing, t.characterSpacing)) did.Add($"character spacing {startSpacing:0.##} -> {t.characterSpacing:0.##}");
         if (startMargin != t.margin)
             did.Add($"margins (L,T,R,B) ({startMargin.x:0.#}, {startMargin.y:0.#}, {startMargin.z:0.#}, {startMargin.w:0.#}) -> " +
                     $"({t.margin.x:0.#}, {t.margin.y:0.#}, {t.margin.z:0.#}, {t.margin.w:0.#})");
