@@ -18,6 +18,7 @@ using UnityEngine;
 /// What it does:
 ///   1. Finds every material that uses the source font's atlas (its default material plus all presets).
 ///   2. Creates a matching preset on the target font's atlas, keeping face/outline/glow/underlay settings.
+///      This includes the source font's own default material, saved as "<target>_FromSourceDefault".
 ///      Optionally applies the underlay from a reference material on the target font.
 ///   3. Repoints every TMP_Text in prefabs and scenes from the source font/materials to the target ones.
 ///   4. Lists any other files still referencing the source font or presets (ScriptableObjects,
@@ -130,19 +131,15 @@ public class TmpFontAssetMigrator : EditorWindow
         }
         log.AppendLine($"\nFound {sourceMats.Count} materials on the source atlas.");
 
-        // 2. Matching presets on the target atlas. The source font's default material maps to the
-        //    target font's default material unless an effect is being added.
+        // 2. Matching presets on the target atlas. The source font's default material is copied too,
+        //    so texts using it keep its look (underlay, outline, etc.) instead of falling back to
+        //    the target's default material.
         var map = new Dictionary<Material, Material>();
         foreach (var src in sourceMats.OrderBy(m => m.name))
         {
-            if (src == sourceFont.material && !applyUnderlay)
-            {
-                map[src] = targetFont.material;
-                log.AppendLine($"  {src.name}  ->  {targetFont.material.name} (target default material)");
-                continue;
-            }
-
-            string newName = src.name.Contains(sourceFont.name)
+            string newName = src == sourceFont.material
+                ? targetFont.name + nameSuffix + "_FromSourceDefault"
+                : src.name.Contains(sourceFont.name)
                 ? src.name.Replace(sourceFont.name, targetFont.name + nameSuffix)
                 : targetFont.name + nameSuffix + "_" + src.name;
             string path = AssetDatabase.GenerateUniqueAssetPath($"{outputFolder}/{Sanitize(newName)}.mat");
