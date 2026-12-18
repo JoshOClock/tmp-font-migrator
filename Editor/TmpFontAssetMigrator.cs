@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using TMPro;
 using UnityEditor;
@@ -389,7 +390,7 @@ public class TmpFontAssetMigrator : EditorWindow
             if (n > 0) PrefabUtility.SaveAsPrefabAsset(root, file);
             PrefabUtility.UnloadPrefabContents(root);
         }
-        Log($"{file}: {n} components");
+        Log($"{file}: {n} components{(fitBounds ? "" : " (fit to old bounds off)")}");
     }
 
     // ---------------------------------------------------------------- Fit to bounds
@@ -402,37 +403,56 @@ public class TmpFontAssetMigrator : EditorWindow
 
     static Measure MeasureText(TMP_Text t)
     {
+        EnsureInitialized(t);
         t.havePropertiesChanged = true;
         t.ForceMeshUpdate(true, true);
-        return new Measure { bounds = t.textBounds, lines = t.textInfo.lineCount };
+        return new Measure { bounds = t.textBounds, lines = t.textInfo != null ? t.textInfo.lineCount : 0 };
+    }
+
+    // Objects in prefabs opened with LoadPrefabContents (and in closed-off preview scenes) may never get
+    // Awake/OnEnable, and TMP won't build a mesh until it's awake, so bounds come back empty. Run them by hand.
+    static readonly FieldInfo IsAwakeField = typeof(TMP_Text).GetField("m_isAwake", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    static void EnsureInitialized(TMP_Text t)
+    {
+        if (IsAwakeField == null || (bool)IsAwakeField.GetValue(t)) return;
+        foreach (var name in new[] { "Awake", "OnEnable" })
+        {
+            var m = t.GetType().GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            try { m?.Invoke(t, null); }
+            catch (Exception ex) { Debug.LogWarning($"TMP Font Migrator: {name} failed on {t.name}: {ex.InnerException?.Message ?? ex.Message}"); }
+        }
     }
 
     // Adjusts font size and margins so the text renders where and how big it did with the old font.
     // Font size handles height; margins move the text inside its own rect, so layout around it is untouched.
     void FitToBounds(TMP_Text t, Measure before, string where)
     {
-        if (before == null || string.IsNullOrEmpty(t.text) || before.bounds.size.y < 0.01f)
-            return; // nothing rendered to compare
-        if (t.enableAutoSizing)
-        {
-            Log($"  SKIP fit (auto size): {where}");
-            return;
-        }
+        if (string.IsNullOrEmpty(t.text)) { Log($"  fit skipped, empty text: {where}"); return; }
+        if (before == null || before.bounds.size.y < 0.01f) { Log($"  fit skipped, old font rendered nothing to measure: {where}"); return; }
+        if (t.enableAutoSizing) { Log($"  fit skipped, auto size: {where}"); return; }
 
         var after = MeasureText(t);
-        if (after.bounds.size.y < 0.01f) { Log($"  SKIP fit (renders empty after): {where}"); return; }
+        if (after.bounds.size.y < 0.01f) { Log($"  fit skipped, new font rendered nothing to measure: {where}"); return; }
+
+        float h = before.bounds.size.y;
+        float startH = (after.bounds.size.y - h) / h * 100f;
+        float startPos = (after.bounds.center.y - before.bounds.center.y) / h * 100f;
+        var did = new List<string>();
 
         // Height -> font size. Only when wrapping didn't change, otherwise the heights aren't comparable.
         if (after.lines == before.lines)
         {
-            float s = before.bounds.size.y / after.bounds.size.y;
+            float s = h / after.bounds.size.y;
             if (Mathf.Abs(s - 1f) > 0.01f && s > 0.5f && s < 2f)
             {
+                float old = t.fontSize;
                 t.fontSize *= s;
+                did.Add($"font size {old:0.##} -> {t.fontSize:0.##}");
                 after = MeasureText(t);
             }
         }
-        else Log($"  NOTE line count {before.lines} -> {after.lines}, size not fitted: {where}");
+        else did.Add($"lines {before.lines} -> {after.lines}, size not fitted");
 
         // Center -> margins. Moving both margins of an axis by the same amount shifts the text area
         // without resizing it, so this works for any alignment.
@@ -443,16 +463,19 @@ public class TmpFontAssetMigrator : EditorWindow
             m.x += d.x; m.z -= d.x;
             m.y -= d.y; m.w += d.y;
             t.margin = m;
+            did.Add($"moved ({d.x:0.##}, {d.y:0.##})");
             after = MeasureText(t);
         }
 
-        // Report anything still noticeably off.
-        float h = before.bounds.size.y;
-        float sizeErr = Mathf.Abs(after.bounds.size.y - h) / h;
-        float posErr = Vector2.Distance(before.bounds.center, after.bounds.center) / h;
-        float widthErr = before.bounds.size.x > 0.01f ? (after.bounds.size.x - before.bounds.size.x) / before.bounds.size.x : 0f;
-        if (sizeErr > 0.02f || posErr > 0.02f || Mathf.Abs(widthErr) > 0.1f)
-            Log($"  CHECK {where}: height {sizeErr * 100f:0.#}% off, center {posErr * 100f:0.#}% of height off, width {widthErr * 100f:+0.#;-0.#}%");
+        float endH = (after.bounds.size.y - h) / h * 100f;
+        float endPos = Vector2.Distance(before.bounds.center, after.bounds.center) / h * 100f;
+        float widthErr = before.bounds.size.x > 0.01f ? (after.bounds.size.x - before.bounds.size.x) / before.bounds.size.x * 100f : 0f;
+        bool check = Mathf.Abs(endH) > 2f || endPos > 2f || Mathf.Abs(widthErr) > 10f;
+
+        Log($"  {(check ? "CHECK" : "fit")} {where}\n" +
+            $"      before fit: height {startH:+0.#;-0.#;0}%, vertical {startPos:+0.#;-0.#;0}% of height\n" +
+            $"      {(did.Count > 0 ? string.Join(", ", did) : "no change needed")}\n" +
+            $"      result: height {endH:+0.#;-0.#;0}%, center off {endPos:0.#}%, width {widthErr:+0.#;-0.#;0}%");
     }
 
     Material GetOrCreatePreset(Entry e)
