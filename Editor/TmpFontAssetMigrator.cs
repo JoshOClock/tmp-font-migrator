@@ -99,7 +99,7 @@ public class TmpFontAssetMigrator : EditorWindow
             "so letters render the same height on the target font."), matchTextSize);
         fitBounds = EditorGUILayout.Toggle(new GUIContent("Fit to old bounds",
             "Measures each text's rendered bounds with the old font, then after migrating fine-tunes font size " +
-            "and shifts the text's margins so it matches. Measures the text saved in the prefab/scene. " +
+            "and shifts the text's margins so the letter shapes match. Measures the text saved in the prefab/scene. " +
             "Skips empty and auto-size text. Leaves the RectTransform alone."), fitBounds);
         keepReference = EditorGUILayout.Toggle(new GUIContent("Leave old copy (selected objects)",
             "Migrate selected objects also leaves a faded red copy of each text with the old font behind it, " +
@@ -570,7 +570,32 @@ public class TmpFontAssetMigrator : EditorWindow
         EnsureInitialized(t);
         t.havePropertiesChanged = true;
         t.ForceMeshUpdate(true, true);
-        return new Measure { bounds = t.textBounds, lines = t.textInfo != null ? t.textInfo.lineCount : 0 };
+        return new Measure { bounds = InkBounds(t), lines = t.textInfo != null ? t.textInfo.lineCount : 0 };
+    }
+
+    // Bounds of the visible letter shapes, from each glyph's own metrics (no SDF padding).
+    // TMP's textBounds (the yellow box) uses the font's ascender/descender lines instead, which
+    // differ between fonts, so two texts can have matching boxes while the letters sit differently.
+    static Bounds InkBounds(TMP_Text t)
+    {
+        var info = t.textInfo;
+        bool any = false;
+        Vector2 min = Vector2.positiveInfinity, max = Vector2.negativeInfinity;
+        for (int i = 0; info != null && i < info.characterCount; i++)
+        {
+            var c = info.characterInfo[i];
+            if (!c.isVisible || c.textElement == null || c.textElement.glyph == null) continue;
+            var g = c.textElement.glyph.metrics;
+            float left = c.origin + g.horizontalBearingX * c.scale;
+            float top = c.baseLine + g.horizontalBearingY * c.scale;
+            min = Vector2.Min(min, new Vector2(left, top - g.height * c.scale));
+            max = Vector2.Max(max, new Vector2(left + g.width * c.scale, top));
+            any = true;
+        }
+        if (!any) return t.textBounds;
+        var b = new Bounds();
+        b.SetMinMax(min, max);
+        return b;
     }
 
     // Objects in prefabs opened with LoadPrefabContents (and in closed-off preview scenes) may never get
