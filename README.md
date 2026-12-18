@@ -15,7 +15,8 @@ Copy the `Editor` folder into your project's `Assets`. Open it from **Tools > Te
    - **Migrate** on a file row migrates just that file for that material.
    - **Migrate** on a material row migrates every file using it.
    - **Migrate all** does everything.
-4. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.
+4. Click **Check presets** to compare each preset with its source as it will look on screen (see below).
+5. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.
 
 Commit before migrating.
 
@@ -27,5 +28,7 @@ Commit before migrating.
 - Values inherited from a nested prefab are left for that prefab's own file, so no new overrides are created.
 - **Apply underlay** is only for adding a shadow that no material has, such as one baked into the source atlas. Existing underlays come across without it.
 - **Scale effects to match** (on by default) adjusts outline, dilate, softness, underlay and glow values when the fonts differ in padding or sampling point size, so effects look the same size on the target font. The scale factor shows in the window. Values that would go past TMP's limits are clamped and logged; that means the target font needs more padding.
+- **Match text size** (on by default) multiplies font size and auto-size min/max on migrated text by the cap height ratio between the fonts, so letters render the same height. Effect scaling accounts for this. Rich text `<size>` tags are not changed.
+- **Check presets** reports font metric differences (cap height, ascent, descent, line height, after size matching) and, for each preset, any keyword, color or on-screen effect size that differs from its source by more than 2%. On-screen size accounts for padding, point size, face scale, text size change and TMP's scale ratios. A difference usually means a value was clamped or TMP's scale ratio shrank an effect because it overflowed the padding.
 - **Rebuild** (per material) and **Rebuild all presets** regenerate presets already created, in place, keeping their GUIDs so migrated text keeps pointing at them. Use after changing options.
 - The leftover scan needs Force Text asset serialization. Code that loads fonts or materials by address or path is not checked.

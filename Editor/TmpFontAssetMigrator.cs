@@ -54,6 +54,7 @@ public class TmpFontAssetMigrator : EditorWindow
     bool includeScenes = true;
 
     bool scaleEffects = true;
+    bool matchTextSize = true;
     bool applyUnderlay;
     Material underlayReference;
     bool overwriteExistingUnderlay;
@@ -86,11 +87,15 @@ public class TmpFontAssetMigrator : EditorWindow
         scaleEffects = EditorGUILayout.Toggle(new GUIContent("Scale effects to match",
             "Scales outline, dilate, softness, underlay and glow so they look the same size on the target font " +
             "when the two fonts have different padding or sampling point size."), scaleEffects);
-        if (scaleEffects && sourceFont != null && targetFont != null && sourceFont.material != null && targetFont.material != null)
+        matchTextSize = EditorGUILayout.Toggle(new GUIContent("Match text size",
+            "Multiplies font size (and auto-size min/max) on migrated text by the cap height ratio, " +
+            "so letters render the same height on the target font."), matchTextSize);
+        if (sourceFont != null && targetFont != null && sourceFont.material != null && targetFont.material != null)
         {
             ShaderUtilities.GetShaderPropertyIDs();
             EditorGUI.indentLevel++;
-            EditorGUILayout.LabelField($"Scale factor: {EffectScale(sourceFont.material):0.###}  " +
+            if (matchTextSize) EditorGUILayout.LabelField($"Text size factor: {SizeRatio():0.###}", EditorStyles.miniLabel);
+            if (scaleEffects) EditorGUILayout.LabelField($"Effect scale factor: {EffectScale(sourceFont.material):0.###}  " +
                 $"(padding {sourceFont.atlasPadding} -> {targetFont.atlasPadding}, point size {sourceFont.faceInfo.pointSize} -> {targetFont.faceInfo.pointSize})",
                 EditorStyles.miniLabel);
             EditorGUI.indentLevel--;
@@ -120,6 +125,7 @@ public class TmpFontAssetMigrator : EditorWindow
                     MigrateAll();
             using (new EditorGUI.DisabledScope(!scanned || !entries.Any(e => e.preset != null)))
                 if (GUILayout.Button("Rebuild all presets")) foreach (var e in entries) RebuildPreset(e);
+            if (GUILayout.Button("Check presets")) CheckPresets();
             if (GUILayout.Button("Find leftover references")) FindLeftovers();
         }
 
@@ -344,7 +350,18 @@ public class TmpFontAssetMigrator : EditorWindow
                 var so = new SerializedObject(t);
                 var fontProp = so.FindProperty("m_fontAsset");
                 var matProp = so.FindProperty("m_sharedMaterial");
-                if (fontProp.objectReferenceValue == sourceFont) fontProp.objectReferenceValue = targetFont;
+                if (fontProp.objectReferenceValue == sourceFont)
+                {
+                    fontProp.objectReferenceValue = targetFont;
+                    // Only resize when this component's font actually switched here, so nothing gets scaled twice.
+                    float r = matchTextSize ? SizeRatio() : 1f;
+                    if (!Mathf.Approximately(r, 1f))
+                        foreach (var name in new[] { "m_fontSize", "m_fontSizeBase", "m_fontSizeMin", "m_fontSizeMax" })
+                        {
+                            var sp = so.FindProperty(name);
+                            if (sp != null) sp.floatValue *= r;
+                        }
+                }
                 matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
                 so.ApplyModifiedPropertiesWithoutUndo();
                 n++;
@@ -432,8 +449,26 @@ public class TmpFontAssetMigrator : EditorWindow
         float dstGS = targetFont.material.HasProperty(ShaderUtilities.ID_GradientScale)
             ? targetFont.material.GetFloat(ShaderUtilities.ID_GradientScale) : targetFont.atlasPadding + 1;
         float srcPS = sourceFont.faceInfo.pointSize, dstPS = targetFont.faceInfo.pointSize;
+        float srcS = FaceScale(sourceFont), dstS = FaceScale(targetFont);
         if (srcGS <= 0 || dstGS <= 0 || srcPS <= 0 || dstPS <= 0) return 1f;
-        return (srcGS / srcPS) * (dstPS / dstGS);
+        // Migrated text is also resized by SizeRatio, which enlarges effects by the same amount, so divide it out.
+        return (srcGS * srcS / srcPS) / (dstGS * dstS / dstPS) / (matchTextSize ? SizeRatio() : 1f);
+    }
+
+    static float FaceScale(TMP_FontAsset f) => f.faceInfo.scale > 0 ? f.faceInfo.scale : 1f;
+
+    // Cap height per unit of font size, including the font's Face Info scale. Falls back to ascent.
+    static float CapPerEm(TMP_FontAsset f)
+    {
+        var fi = f.faceInfo;
+        float cap = fi.capLine > 0 ? fi.capLine : fi.ascentLine;
+        return fi.pointSize > 0 ? cap / fi.pointSize * FaceScale(f) : 0f;
+    }
+
+    float SizeRatio()
+    {
+        float src = CapPerEm(sourceFont), dst = CapPerEm(targetFont);
+        return src > 0 && dst > 0 ? src / dst : 1f;
     }
 
     static readonly string[] ScaledProps =
@@ -462,6 +497,94 @@ public class TmpFontAssetMigrator : EditorWindow
             dst.SetFloat(id, v);
         }
     }
+
+    // ---------------------------------------------------------------- Check
+
+    static readonly (string prop, string ratio)[] EffectProps =
+    {
+        ("_FaceDilate", "_ScaleRatioA"), ("_OutlineWidth", "_ScaleRatioA"), ("_OutlineSoftness", "_ScaleRatioA"),
+        ("_UnderlayOffsetX", "_ScaleRatioC"), ("_UnderlayOffsetY", "_ScaleRatioC"),
+        ("_UnderlayDilate", "_ScaleRatioC"), ("_UnderlaySoftness", "_ScaleRatioC"),
+        ("_GlowOffset", "_ScaleRatioB"), ("_GlowInner", "_ScaleRatioB"), ("_GlowOuter", "_ScaleRatioB"),
+    };
+    static readonly string[] Keywords = { "OUTLINE_ON", "UNDERLAY_ON", "UNDERLAY_INNER", "GLOW_ON", "BEVEL_ON" };
+    static readonly string[] Colors = { "_FaceColor", "_OutlineColor", "_UnderlayColor", "_GlowColor" };
+
+    // Compares each source material with its preset as they'd actually appear on screen,
+    // accounting for padding, point size, face scale, text size change and TMP's scale ratios.
+    void CheckPresets()
+    {
+        if (!scanned) Scan();
+        ShaderUtilities.GetShaderPropertyIDs();
+
+        var sf = sourceFont.faceInfo; var tf = targetFont.faceInfo;
+        Log("\n=== Font metrics (per unit of font size) ===");
+        void Metric(string label, float a, float b)
+        {
+            float pct = a != 0 ? (b - a) / Mathf.Abs(a) * 100f : 0f;
+            Log($"  {label,-12} {a,8:0.####}  ->  {b,8:0.####}{(Mathf.Abs(pct) > 1f ? $"   ({pct:+0.#;-0.#}%)" : "")}");
+        }
+        float r = matchTextSize ? SizeRatio() : 1f;
+        float sEm = FaceScale(sourceFont) / sf.pointSize, tEm = FaceScale(targetFont) / tf.pointSize * r;
+        Metric("Cap height", sf.capLine * sEm, tf.capLine * tEm);
+        Metric("Ascent", sf.ascentLine * sEm, tf.ascentLine * tEm);
+        Metric("Descent", sf.descentLine * sEm, tf.descentLine * tEm);
+        Metric("Line height", sf.lineHeight * sEm, tf.lineHeight * tEm);
+        Log($"  (target values include the {r:0.###} text size factor)");
+        if (sourceFont.atlasRenderMode != targetFont.atlasRenderMode)
+            Log($"  Render mode differs: {sourceFont.atlasRenderMode} -> {targetFont.atlasRenderMode}. Edges will look different.");
+
+        Log("\n=== Presets (on-screen size, relative to the text) ===");
+        int issues = 0, unbuilt = 0;
+        foreach (var e in entries.Where(x => x.source != null))
+        {
+            if (e.preset == null) { unbuilt++; continue; }
+            var diffs = DiffMaterial(e.source, e.preset, r);
+            if (diffs.Count == 0) continue;
+            issues++;
+            Log($"{e.source.name}  vs  {e.preset.name}");
+            foreach (var d in diffs) Log("  " + d);
+        }
+        Log(issues == 0 ? "All created presets match." : $"{issues} presets differ.");
+        if (unbuilt > 0) Log($"{unbuilt} materials have no preset yet (use Create preset to check them).");
+    }
+
+    List<string> DiffMaterial(Material src, Material dst, float sizeRatio)
+    {
+        var diffs = new List<string>();
+        var a = new Material(src); ShaderUtilities.UpdateShaderRatios(a);
+        var b = new Material(dst); ShaderUtilities.UpdateShaderRatios(b);
+
+        // Screen size of one SDF unit, per unit of font size.
+        float unitA = Get(a, "_GradientScale", 1) * FaceScale(sourceFont) / sourceFont.faceInfo.pointSize;
+        float unitB = Get(b, "_GradientScale", 1) * FaceScale(targetFont) / targetFont.faceInfo.pointSize * sizeRatio;
+
+        foreach (var k in Keywords)
+            if (a.IsKeywordEnabled(k) != b.IsKeywordEnabled(k))
+                diffs.Add($"{k}: {(a.IsKeywordEnabled(k) ? "on" : "off")} -> {(b.IsKeywordEnabled(k) ? "on" : "off")}");
+
+        foreach (var (prop, ratio) in EffectProps)
+        {
+            if (!a.HasProperty(prop) || !b.HasProperty(prop)) continue;
+            float va = a.GetFloat(prop) * Get(a, ratio, 1) * unitA;
+            float vb = b.GetFloat(prop) * Get(b, ratio, 1) * unitB;
+            if (Mathf.Abs(va) < 1e-5f && Mathf.Abs(vb) < 1e-5f) continue;
+            float pct = Mathf.Abs(va) > 1e-5f ? (vb - va) / Mathf.Abs(va) * 100f : 100f;
+            if (Mathf.Abs(pct) > 2f)
+                diffs.Add($"{prop}: {pct:+0.#;-0.#}% on screen (value {src.GetFloat(prop):0.###} -> {dst.GetFloat(prop):0.###}, " +
+                          $"{ratio} {Get(a, ratio, 1):0.###} -> {Get(b, ratio, 1):0.###})");
+        }
+
+        foreach (var c in Colors)
+            if (a.HasProperty(c) && b.HasProperty(c) && a.GetColor(c) != b.GetColor(c))
+                diffs.Add($"{c}: {a.GetColor(c)} -> {b.GetColor(c)}");
+
+        DestroyImmediate(a);
+        DestroyImmediate(b);
+        return diffs;
+    }
+
+    static float Get(Material m, string prop, float fallback) => m.HasProperty(prop) ? m.GetFloat(prop) : fallback;
 
     // ---------------------------------------------------------------- Leftovers
 
