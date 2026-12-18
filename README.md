@@ -14,6 +14,7 @@ Copy the `Editor` folder into your project's `Assets`. Open it from **Tools > Te
    - **Create preset** makes the new material on the target atlas without touching any text, so you can check it first.
    - **Migrate** on a file row migrates just that file for that material.
    - **Migrate** on a material row migrates every file using it.
+   - Tick files (or a material to tick all its files) and click **Migrate selected**.
    - **Migrate all** does everything.
 4. Click **Check presets** to compare each preset with its source as it will look on screen (see below).
 5. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.

@@ -36,6 +36,7 @@ public class TmpFontAssetMigrator : EditorWindow
         public bool isScene;
         public List<string> objects = new List<string>();
         public bool foldout;
+        public bool selected;
     }
 
     class Entry
@@ -146,7 +147,16 @@ public class TmpFontAssetMigrator : EditorWindow
     void DrawList()
     {
         int total = entries.Sum(e => e.usages.Sum(u => u.objects.Count));
+        int selectedCount = entries.Sum(e => e.usages.Where(u => u.selected).Sum(u => u.objects.Count));
         EditorGUILayout.LabelField($"{entries.Count} materials, {total} text components left to migrate", EditorStyles.boldLabel);
+
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            if (GUILayout.Button("Select all", GUILayout.Width(80))) foreach (var u in entries.SelectMany(x => x.usages)) u.selected = true;
+            if (GUILayout.Button("Select none", GUILayout.Width(85))) foreach (var u in entries.SelectMany(x => x.usages)) u.selected = false;
+            using (new EditorGUI.DisabledScope(selectedCount == 0))
+                if (GUILayout.Button($"Migrate selected ({selectedCount})")) MigrateSelected();
+        }
 
         listScroll = EditorGUILayout.BeginScrollView(listScroll, GUILayout.ExpandHeight(true));
         foreach (var e in entries.ToList())
@@ -154,6 +164,13 @@ public class TmpFontAssetMigrator : EditorWindow
             using (new EditorGUILayout.HorizontalScope())
             {
                 int count = e.usages.Sum(u => u.objects.Count);
+                // Material checkbox: ticks/unticks all its files. Shows mixed when only some are ticked.
+                bool all = e.usages.Count > 0 && e.usages.All(u => u.selected);
+                EditorGUI.showMixedValue = !all && e.usages.Any(u => u.selected);
+                EditorGUI.BeginChangeCheck();
+                bool now = EditorGUILayout.Toggle(all, GUILayout.Width(16));
+                if (EditorGUI.EndChangeCheck()) foreach (var u in e.usages) u.selected = now;
+                EditorGUI.showMixedValue = false;
                 e.foldout = EditorGUILayout.Foldout(e.foldout, $"{e.Label}  ({count})", true);
                 if (e.source != null && GUILayout.Button("Ping", GUILayout.Width(40))) EditorGUIUtility.PingObject(e.source);
                 if (e.source != null)
@@ -175,6 +192,8 @@ public class TmpFontAssetMigrator : EditorWindow
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
+                    GUILayout.Space(16);
+                    u.selected = EditorGUILayout.Toggle(u.selected, GUILayout.Width(16));
                     u.foldout = EditorGUILayout.Foldout(u.foldout, $"{u.file}  ({u.objects.Count})", true);
                     if (GUILayout.Button("Ping", GUILayout.Width(40)))
                         EditorGUIUtility.PingObject(AssetDatabase.LoadMainAssetAtPath(u.file));
@@ -314,6 +333,30 @@ public class TmpFontAssetMigrator : EditorWindow
         if (setup.Length > 0 && files.Any(u => u.isScene)) EditorSceneManager.RestoreSceneManagerSetup(setup);
         foreach (var e in entries) e.usages.Clear();
         Log("Migrated all. Run 'Find leftover references' next.");
+    }
+
+    // Migrates ticked file rows. Each file is opened once for all the materials ticked in it.
+    void MigrateSelected()
+    {
+        var picks = entries.SelectMany(e => e.usages.Where(u => u.selected).Select(u => (e, u))).ToList();
+        if (picks.Count == 0) return;
+        foreach (var (e, _) in picks) if (e.source != null) GetOrCreatePreset(e);
+
+        bool anyScene = picks.Any(p => p.u.isScene);
+        if (anyScene && !EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+
+        var byFile = picks.GroupBy(p => p.u.file).ToList();
+        for (int i = 0; i < byFile.Count; i++)
+        {
+            var g = byFile[i];
+            EditorUtility.DisplayProgressBar("Migrating selected", g.Key, (float)i / byFile.Count);
+            MigrateFile(g.Key, g.First().u.isScene, g.Select(p => p.e).Distinct());
+        }
+        EditorUtility.ClearProgressBar();
+        if (anyScene && setup.Length > 0) EditorSceneManager.RestoreSceneManagerSetup(setup);
+
+        foreach (var (e, u) in picks) e.usages.Remove(u);
     }
 
     void MigrateEntry(Entry e)
