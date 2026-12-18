@@ -53,6 +53,7 @@ public class TmpFontAssetMigrator : EditorWindow
     string outputFolder = "";
     bool includeScenes = true;
 
+    bool scaleEffects = true;
     bool applyUnderlay;
     Material underlayReference;
     bool overwriteExistingUnderlay;
@@ -82,6 +83,19 @@ public class TmpFontAssetMigrator : EditorWindow
         outputFolder = EditorGUILayout.TextField("Output folder", outputFolder);
         includeScenes = EditorGUILayout.Toggle("Include scenes", includeScenes);
 
+        scaleEffects = EditorGUILayout.Toggle(new GUIContent("Scale effects to match",
+            "Scales outline, dilate, softness, underlay and glow so they look the same size on the target font " +
+            "when the two fonts have different padding or sampling point size."), scaleEffects);
+        if (scaleEffects && sourceFont != null && targetFont != null && sourceFont.material != null && targetFont.material != null)
+        {
+            ShaderUtilities.GetShaderPropertyIDs();
+            EditorGUI.indentLevel++;
+            EditorGUILayout.LabelField($"Scale factor: {EffectScale(sourceFont.material):0.###}  " +
+                $"(padding {sourceFont.atlasPadding} -> {targetFont.atlasPadding}, point size {sourceFont.faceInfo.pointSize} -> {targetFont.faceInfo.pointSize})",
+                EditorStyles.miniLabel);
+            EditorGUI.indentLevel--;
+        }
+
         applyUnderlay = EditorGUILayout.Toggle(new GUIContent("Apply underlay",
             "Only for adding a shadow that no material has (e.g. it was baked into the source atlas). " +
             "Existing underlays are carried across without this."), applyUnderlay);
@@ -104,6 +118,8 @@ public class TmpFontAssetMigrator : EditorWindow
                 if (GUILayout.Button("Migrate all") &&
                     EditorUtility.DisplayDialog("Migrate all", "Rewrites every listed prefab/scene. Commit first.", "Migrate", "Cancel"))
                     MigrateAll();
+            using (new EditorGUI.DisabledScope(!scanned || !entries.Any(e => e.preset != null)))
+                if (GUILayout.Button("Rebuild all presets")) foreach (var e in entries) RebuildPreset(e);
             if (GUILayout.Button("Find leftover references")) FindLeftovers();
         }
 
@@ -131,7 +147,11 @@ public class TmpFontAssetMigrator : EditorWindow
                 if (e.source != null)
                 {
                     if (e.preset == null) { if (GUILayout.Button("Create preset", GUILayout.Width(95))) GetOrCreatePreset(e); }
-                    else if (GUILayout.Button("Preset", GUILayout.Width(95))) { EditorGUIUtility.PingObject(e.preset); Selection.activeObject = e.preset; }
+                    else
+                    {
+                        if (GUILayout.Button("Preset", GUILayout.Width(55))) { EditorGUIUtility.PingObject(e.preset); Selection.activeObject = e.preset; }
+                        if (GUILayout.Button("Rebuild", GUILayout.Width(60))) RebuildPreset(e);
+                    }
                 }
                 using (new EditorGUI.DisabledScope(count == 0))
                     if (GUILayout.Button("Migrate", GUILayout.Width(65))) MigrateEntry(e);
@@ -359,7 +379,34 @@ public class TmpFontAssetMigrator : EditorWindow
                 : targetFont.name + nameSuffix + "_" + src.name;
         string path = AssetDatabase.GenerateUniqueAssetPath($"{outputFolder}/{Sanitize(newName)}.mat");
 
-        var m = new Material(src) { name = Path.GetFileNameWithoutExtension(path) };
+        var m = BuildMaterial(src);
+        m.name = Path.GetFileNameWithoutExtension(path);
+        AssetDatabase.CreateAsset(m, path);
+        var importer = AssetImporter.GetAtPath(path);
+        importer.userData = Tag + e.sourceId;
+        importer.SaveAndReimport();
+
+        e.preset = AssetDatabase.LoadAssetAtPath<Material>(path);
+        Log($"Created {path}");
+        return e.preset;
+    }
+
+    // Rewrites an existing preset in place from its source, keeping its GUID so references stay intact.
+    void RebuildPreset(Entry e)
+    {
+        if (e.preset == null || e.source == null) return;
+        var m = BuildMaterial(e.source);
+        m.name = e.preset.name;
+        EditorUtility.CopySerialized(m, e.preset);
+        EditorUtility.SetDirty(e.preset);
+        AssetDatabase.SaveAssets();
+        Log($"Rebuilt {AssetDatabase.GetAssetPath(e.preset)}");
+    }
+
+    Material BuildMaterial(Material src)
+    {
+        var m = new Material(src);
+        if (scaleEffects) ScaleEffects(src, m);
         CopyAtlasProps(targetFont.material, m);
         m.SetTexture(ShaderUtilities.ID_MainTex, targetFont.atlasTexture);
 
@@ -371,18 +418,49 @@ public class TmpFontAssetMigrator : EditorWindow
             else if (hasUnderlay && !overwriteExistingUnderlay)
                 Log($"NOTE {src.name}: has its own underlay, kept.");
             else
-                CopyUnderlay(underlayReference, m);
+                CopyUnderlay(underlayReference, m); // reference is already on the target font, so not scaled
         }
         ShaderUtilities.UpdateShaderRatios(m);
+        return m;
+    }
 
-        AssetDatabase.CreateAsset(m, path);
-        var importer = AssetImporter.GetAtPath(path);
-        importer.userData = Tag + e.sourceId;
-        importer.SaveAndReimport();
+    // TMP effect values are in SDF units. On screen they scale with gradient scale (padding + 1)
+    // divided by sampling point size, so this factor keeps them the same visual size on the target font.
+    float EffectScale(Material src)
+    {
+        float srcGS = src.HasProperty(ShaderUtilities.ID_GradientScale) ? src.GetFloat(ShaderUtilities.ID_GradientScale) : sourceFont.atlasPadding + 1;
+        float dstGS = targetFont.material.HasProperty(ShaderUtilities.ID_GradientScale)
+            ? targetFont.material.GetFloat(ShaderUtilities.ID_GradientScale) : targetFont.atlasPadding + 1;
+        float srcPS = sourceFont.faceInfo.pointSize, dstPS = targetFont.faceInfo.pointSize;
+        if (srcGS <= 0 || dstGS <= 0 || srcPS <= 0 || dstPS <= 0) return 1f;
+        return (srcGS / srcPS) * (dstPS / dstGS);
+    }
 
-        e.preset = AssetDatabase.LoadAssetAtPath<Material>(path);
-        Log($"Created {path}");
-        return e.preset;
+    static readonly string[] ScaledProps =
+    {
+        "_FaceDilate", "_OutlineWidth", "_OutlineSoftness",
+        "_UnderlayOffsetX", "_UnderlayOffsetY", "_UnderlayDilate", "_UnderlaySoftness",
+        "_GlowOffset", "_GlowInner", "_GlowOuter",
+    };
+
+    void ScaleEffects(Material src, Material dst)
+    {
+        float k = EffectScale(src);
+        if (Mathf.Approximately(k, 1f)) return;
+        foreach (var name in ScaledProps)
+        {
+            int id = Shader.PropertyToID(name);
+            if (!dst.HasProperty(id)) continue;
+            float v = src.GetFloat(id) * k;
+            float min = name == "_OutlineWidth" || name == "_OutlineSoftness" || name == "_UnderlaySoftness" ||
+                        name == "_GlowInner" || name == "_GlowOuter" ? 0f : -1f;
+            if (v < min || v > 1f)
+            {
+                Log($"WARNING {src.name}: {name} {src.GetFloat(id):0.###} x {k:0.###} = {v:0.###}, clamped. Target font needs more padding for this effect.");
+                v = Mathf.Clamp(v, min, 1f);
+            }
+            dst.SetFloat(id, v);
+        }
     }
 
     // ---------------------------------------------------------------- Leftovers
