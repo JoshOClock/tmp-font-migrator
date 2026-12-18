@@ -1,4 +1,5 @@
 #if UNITY_EDITOR
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -11,24 +12,41 @@ using UnityEngine;
 /// <summary>
 /// Moves TextMeshPro text from one font asset to another, carrying its material presets across.
 ///
-/// Typical uses:
-///   - Merging a duplicate font asset (e.g. one with an effect baked into its atlas) into the base font.
-///   - Swapping a project from one font asset to a regenerated one.
+/// Workflow:
+///   1. Pick source (font to get rid of) and target (font to keep), then Scan.
+///   2. The list shows every material on the source atlas and every prefab/scene using it.
+///   3. Migrate one file, one material, or everything. "Create preset" alone makes the new
+///      material without touching any text, so you can check how it looks first.
+///   4. "Find leftover references" lists other files still pointing at the source font/presets.
 ///
-/// What it does:
-///   1. Finds every material that uses the source font's atlas (its default material plus all presets).
-///   2. Creates a matching preset on the target font's atlas, keeping face/outline/glow/underlay settings.
-///      This includes the source font's own default material, saved as "<target>_FromSourceDefault".
-///      Optionally applies the underlay from a reference material on the target font.
-///   3. Repoints every TMP_Text in prefabs and scenes from the source font/materials to the target ones.
-///   4. Lists any other files still referencing the source font or presets (ScriptableObjects,
-///      Addressables groups, etc.) for manual cleanup.
+/// New presets are tagged in their import settings with the material they came from, so re-scanning
+/// (or reopening Unity) reuses them instead of making duplicates.
 ///
-/// Run "Dry run" first and read the log. Commit to version control before "Migrate".
-/// Put this file in an Editor folder. Open it from Tools > TextMeshPro > Font Asset Migrator.
+/// Commit to version control before migrating. Put this file in an Editor folder.
+/// Open from Tools > TextMeshPro > Font Asset Migrator.
 /// </summary>
 public class TmpFontAssetMigrator : EditorWindow
 {
+    const string Tag = "TmpFontAssetMigrator:";
+
+    class Usage
+    {
+        public string file;
+        public bool isScene;
+        public List<string> objects = new List<string>();
+        public bool foldout;
+    }
+
+    class Entry
+    {
+        public Material source;      // null = texts on the source font whose material isn't on the source atlas
+        public string sourceId;
+        public Material preset;
+        public List<Usage> usages = new List<Usage>();
+        public bool foldout;
+        public string Label => source != null ? source.name : "(font only, material not on source atlas)";
+    }
+
     TMP_FontAsset sourceFont;
     TMP_FontAsset targetFont;
     string nameSuffix = "";
@@ -39,53 +57,106 @@ public class TmpFontAssetMigrator : EditorWindow
     Material underlayReference;
     bool overwriteExistingUnderlay;
 
-    Vector2 scroll;
-    string lastLog = "";
+    List<Entry> entries;
+    HashSet<Material> sourceMats = new HashSet<Material>();
+    bool scanned;
+    Vector2 listScroll, logScroll;
+    readonly StringBuilder log = new StringBuilder();
 
     [MenuItem("Tools/TextMeshPro/Font Asset Migrator")]
     static void Open() => GetWindow<TmpFontAssetMigrator>("TMP Font Migrator");
 
+    // ---------------------------------------------------------------- UI
+
     void OnGUI()
     {
-        EditorGUILayout.LabelField("Fonts", EditorStyles.boldLabel);
+        EditorGUI.BeginChangeCheck();
         sourceFont = (TMP_FontAsset)EditorGUILayout.ObjectField("Source font (migrate from)", sourceFont, typeof(TMP_FontAsset), false);
         targetFont = (TMP_FontAsset)EditorGUILayout.ObjectField("Target font (migrate to)", targetFont, typeof(TMP_FontAsset), false);
+        if (EditorGUI.EndChangeCheck()) { scanned = false; entries = null; }
 
-        EditorGUILayout.Space();
-        EditorGUILayout.LabelField("New presets", EditorStyles.boldLabel);
         nameSuffix = EditorGUILayout.TextField(new GUIContent("Name suffix",
-            "Preset names have the source font name replaced by target font name + this suffix."), nameSuffix);
+            "New preset names have the source font name replaced by target font name + this suffix."), nameSuffix);
         if (targetFont != null && string.IsNullOrEmpty(outputFolder))
             outputFolder = Path.GetDirectoryName(AssetDatabase.GetAssetPath(targetFont)).Replace('\\', '/');
         outputFolder = EditorGUILayout.TextField("Output folder", outputFolder);
-
-        EditorGUILayout.Space();
-        EditorGUILayout.LabelField("Optional effect", EditorStyles.boldLabel);
-        applyUnderlay = EditorGUILayout.Toggle(new GUIContent("Apply underlay",
-            "Copy underlay settings from a reference material onto every new preset. " +
-            "Use when the source font had an effect baked into its atlas."), applyUnderlay);
-        using (new EditorGUI.DisabledScope(!applyUnderlay))
-        {
-            underlayReference = (Material)EditorGUILayout.ObjectField("Underlay reference", underlayReference, typeof(Material), false);
-            overwriteExistingUnderlay = EditorGUILayout.Toggle("Overwrite existing underlay", overwriteExistingUnderlay);
-        }
-
-        EditorGUILayout.Space();
         includeScenes = EditorGUILayout.Toggle("Include scenes", includeScenes);
 
-        string problem = Validate();
-        if (problem != null) EditorGUILayout.HelpBox(problem, MessageType.Warning);
-
-        using (new EditorGUI.DisabledScope(problem != null))
+        applyUnderlay = EditorGUILayout.Toggle(new GUIContent("Apply underlay",
+            "Only for adding a shadow that no material has (e.g. it was baked into the source atlas). " +
+            "Existing underlays are carried across without this."), applyUnderlay);
+        if (applyUnderlay)
         {
-            if (GUILayout.Button("Dry run")) Run(false);
-            if (GUILayout.Button("Migrate") &&
-                EditorUtility.DisplayDialog("Migrate", "This creates materials and rewrites prefabs/scenes. Commit first.", "Migrate", "Cancel"))
-                Run(true);
+            EditorGUI.indentLevel++;
+            underlayReference = (Material)EditorGUILayout.ObjectField("Underlay reference", underlayReference, typeof(Material), false);
+            overwriteExistingUnderlay = EditorGUILayout.Toggle("Overwrite existing underlay", overwriteExistingUnderlay);
+            EditorGUI.indentLevel--;
         }
 
-        scroll = EditorGUILayout.BeginScrollView(scroll);
-        EditorGUILayout.TextArea(lastLog, GUILayout.ExpandHeight(true));
+        string problem = Validate();
+        if (problem != null) { EditorGUILayout.HelpBox(problem, MessageType.Warning); return; }
+
+        EditorGUILayout.Space();
+        using (new EditorGUILayout.HorizontalScope())
+        {
+            if (GUILayout.Button("Scan")) Scan();
+            using (new EditorGUI.DisabledScope(!scanned || entries.Count == 0))
+                if (GUILayout.Button("Migrate all") &&
+                    EditorUtility.DisplayDialog("Migrate all", "Rewrites every listed prefab/scene. Commit first.", "Migrate", "Cancel"))
+                    MigrateAll();
+            if (GUILayout.Button("Find leftover references")) FindLeftovers();
+        }
+
+        if (scanned) DrawList();
+
+        EditorGUILayout.LabelField("Log", EditorStyles.boldLabel);
+        logScroll = EditorGUILayout.BeginScrollView(logScroll, GUILayout.Height(140));
+        EditorGUILayout.TextArea(log.ToString(), GUILayout.ExpandHeight(true));
+        EditorGUILayout.EndScrollView();
+    }
+
+    void DrawList()
+    {
+        int total = entries.Sum(e => e.usages.Sum(u => u.objects.Count));
+        EditorGUILayout.LabelField($"{entries.Count} materials, {total} text components left to migrate", EditorStyles.boldLabel);
+
+        listScroll = EditorGUILayout.BeginScrollView(listScroll, GUILayout.ExpandHeight(true));
+        foreach (var e in entries.ToList())
+        {
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                int count = e.usages.Sum(u => u.objects.Count);
+                e.foldout = EditorGUILayout.Foldout(e.foldout, $"{e.Label}  ({count})", true);
+                if (e.source != null && GUILayout.Button("Ping", GUILayout.Width(40))) EditorGUIUtility.PingObject(e.source);
+                if (e.source != null)
+                {
+                    if (e.preset == null) { if (GUILayout.Button("Create preset", GUILayout.Width(95))) GetOrCreatePreset(e); }
+                    else if (GUILayout.Button("Preset", GUILayout.Width(95))) { EditorGUIUtility.PingObject(e.preset); Selection.activeObject = e.preset; }
+                }
+                using (new EditorGUI.DisabledScope(count == 0))
+                    if (GUILayout.Button("Migrate", GUILayout.Width(65))) MigrateEntry(e);
+            }
+
+            if (!e.foldout) continue;
+            EditorGUI.indentLevel++;
+            foreach (var u in e.usages.ToList())
+            {
+                using (new EditorGUILayout.HorizontalScope())
+                {
+                    u.foldout = EditorGUILayout.Foldout(u.foldout, $"{u.file}  ({u.objects.Count})", true);
+                    if (GUILayout.Button("Ping", GUILayout.Width(40)))
+                        EditorGUIUtility.PingObject(AssetDatabase.LoadMainAssetAtPath(u.file));
+                    if (GUILayout.Button("Migrate", GUILayout.Width(65))) MigrateUsage(e, u);
+                }
+                if (u.foldout)
+                {
+                    EditorGUI.indentLevel++;
+                    foreach (var o in u.objects) EditorGUILayout.LabelField(o, EditorStyles.miniLabel);
+                    EditorGUI.indentLevel--;
+                }
+            }
+            EditorGUI.indentLevel--;
+        }
         EditorGUILayout.EndScrollView();
     }
 
@@ -106,155 +177,259 @@ public class TmpFontAssetMigrator : EditorWindow
         return null;
     }
 
-    void Run(bool apply)
+    // ---------------------------------------------------------------- Scan
+
+    void Scan()
     {
         ShaderUtilities.GetShaderPropertyIDs();
-        var log = new StringBuilder();
-        log.AppendLine(apply ? "=== MIGRATE ===" : "=== DRY RUN (nothing changed) ===");
-        log.AppendLine($"{sourceFont.name}  ->  {targetFont.name}");
-
+        log.Clear();
+        Log($"Scan: {sourceFont.name} -> {targetFont.name}");
         if (sourceFont.atlasPadding != targetFont.atlasPadding || sourceFont.faceInfo.pointSize != targetFont.faceInfo.pointSize)
-            log.AppendLine($"WARNING: padding {sourceFont.atlasPadding} vs {targetFont.atlasPadding}, " +
-                           $"point size {sourceFont.faceInfo.pointSize} vs {targetFont.faceInfo.pointSize}. " +
-                           "Outline/dilate/glow/underlay widths are relative to these, so presets may render thicker or thinner. Check each one.");
+            Log($"WARNING: padding {sourceFont.atlasPadding} vs {targetFont.atlasPadding}, point size {sourceFont.faceInfo.pointSize} vs {targetFont.faceInfo.pointSize}. " +
+                "Outline/dilate/glow/underlay widths may render thicker or thinner. Check each preset.");
 
-        // 1. Every material on the source atlas.
-        var sourceAtlas = sourceFont.atlasTexture;
-        var sourceMats = new HashSet<Material>();
+        // Source materials, plus presets this tool already made (found by their import tag).
+        sourceMats.Clear();
+        var existingPresets = new Dictionary<string, Material>();
         if (sourceFont.material != null) sourceMats.Add(sourceFont.material);
         foreach (var guid in AssetDatabase.FindAssets("t:Material", new[] { "Assets" }))
         {
             string p = AssetDatabase.GUIDToAssetPath(guid);
+            if (p.EndsWith(".mat"))
+            {
+                var importer = AssetImporter.GetAtPath(p);
+                if (importer != null && importer.userData.StartsWith(Tag))
+                    existingPresets[importer.userData.Substring(Tag.Length)] = AssetDatabase.LoadAssetAtPath<Material>(p);
+            }
             foreach (var m in AssetDatabase.LoadAllAssetsAtPath(p).OfType<Material>())
-                if (m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceAtlas)
+                if (m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceFont.atlasTexture)
                     sourceMats.Add(m);
         }
-        log.AppendLine($"\nFound {sourceMats.Count} materials on the source atlas.");
 
-        // 2. Matching presets on the target atlas. The source font's default material is copied too,
-        //    so texts using it keep its look (underlay, outline, etc.) instead of falling back to
-        //    the target's default material.
-        var map = new Dictionary<Material, Material>();
-        foreach (var src in sourceMats.OrderBy(m => m.name))
+        var byMat = new Dictionary<Material, Entry>();
+        entries = new List<Entry>();
+        foreach (var m in sourceMats.OrderBy(m => m.name))
         {
-            string newName = src == sourceFont.material
-                ? targetFont.name + nameSuffix + "_FromSourceDefault"
-                : src.name.Contains(sourceFont.name)
+            string id = GlobalObjectId.GetGlobalObjectIdSlow(m).ToString();
+            existingPresets.TryGetValue(id, out var preset);
+            var e = new Entry { source = m, sourceId = id, preset = preset };
+            byMat[m] = e;
+            entries.Add(e);
+        }
+        var fontOnly = new Entry();
+
+        void Collect(string file, bool isScene, IEnumerable<TMP_Text> texts)
+        {
+            foreach (var t in texts)
+            {
+                var e = Classify(t, byMat, fontOnly);
+                if (e == null) continue;
+                var u = e.usages.FirstOrDefault(x => x.file == file);
+                if (u == null) e.usages.Add(u = new Usage { file = file, isScene = isScene });
+                u.objects.Add(HierarchyPath(t.transform));
+            }
+        }
+
+        var prefabs = PrefabPaths();
+        for (int i = 0; i < prefabs.Length; i++)
+        {
+            if (EditorUtility.DisplayCancelableProgressBar("Scanning prefabs", prefabs[i], (float)i / prefabs.Length)) break;
+            var root = PrefabUtility.LoadPrefabContents(prefabs[i]);
+            Collect(prefabs[i], false, root.GetComponentsInChildren<TMP_Text>(true));
+            PrefabUtility.UnloadPrefabContents(root);
+        }
+        EditorUtility.ClearProgressBar();
+
+        if (includeScenes) ForEachScene("Scanning scenes", (path, texts) => { Collect(path, true, texts); return false; });
+
+        if (fontOnly.usages.Count > 0) entries.Add(fontOnly);
+        scanned = true;
+        Log($"Found {sourceMats.Count} materials, {entries.Sum(e => e.usages.Sum(u => u.objects.Count))} text components.");
+    }
+
+    // Which entry a text component belongs to, or null if it doesn't need migrating here.
+    // Values inherited from a nested prefab are skipped: they get fixed in that prefab's own file.
+    Entry Classify(TMP_Text t, Dictionary<Material, Entry> byMat, Entry fontOnly)
+    {
+        var so = new SerializedObject(t);
+        var fontProp = so.FindProperty("m_fontAsset");
+        var matProp = so.FindProperty("m_sharedMaterial");
+        bool isInstance = PrefabUtility.IsPartOfPrefabInstance(t);
+        bool ownsFont = !isInstance || fontProp.prefabOverride;
+        bool ownsMat = !isInstance || matProp.prefabOverride;
+
+        var mat = matProp.objectReferenceValue as Material;
+        if (mat != null && ownsMat && byMat.TryGetValue(mat, out var e)) return e;
+        if (ownsFont && fontProp.objectReferenceValue == sourceFont)
+            return mat != null && byMat.TryGetValue(mat, out var e2) ? e2 : fontOnly;
+        return null;
+    }
+
+    // ---------------------------------------------------------------- Migrate
+
+    void MigrateAll()
+    {
+        foreach (var e in entries) if (e.source != null) GetOrCreatePreset(e);
+        var files = entries.SelectMany(e => e.usages).GroupBy(u => u.file).Select(g => g.First()).ToList();
+        if (files.Any(u => u.isScene) && !EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+        for (int i = 0; i < files.Count; i++)
+        {
+            EditorUtility.DisplayProgressBar("Migrating", files[i].file, (float)i / files.Count);
+            MigrateFile(files[i].file, files[i].isScene, entries);
+        }
+        EditorUtility.ClearProgressBar();
+        if (setup.Length > 0 && files.Any(u => u.isScene)) EditorSceneManager.RestoreSceneManagerSetup(setup);
+        foreach (var e in entries) e.usages.Clear();
+        Log("Migrated all. Run 'Find leftover references' next.");
+    }
+
+    void MigrateEntry(Entry e)
+    {
+        if (e.source != null) GetOrCreatePreset(e);
+        if (e.usages.Any(u => u.isScene) && !EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+        foreach (var u in e.usages.ToList()) MigrateFile(u.file, u.isScene, new[] { e });
+        if (setup.Length > 0 && e.usages.Any(u => u.isScene)) EditorSceneManager.RestoreSceneManagerSetup(setup);
+        e.usages.Clear();
+    }
+
+    void MigrateUsage(Entry e, Usage u)
+    {
+        if (e.source != null) GetOrCreatePreset(e);
+        if (u.isScene && !EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+        MigrateFile(u.file, u.isScene, new[] { e });
+        if (setup.Length > 0 && u.isScene) EditorSceneManager.RestoreSceneManagerSetup(setup);
+        e.usages.Remove(u);
+    }
+
+    // Migrates the components in one file that belong to the given entries.
+    void MigrateFile(string file, bool isScene, IEnumerable<Entry> only)
+    {
+        var allowed = new HashSet<Entry>(only);
+        var byMat = entries.Where(e => e.source != null).ToDictionary(e => e.source);
+        var fontOnly = entries.FirstOrDefault(e => e.source == null) ?? new Entry();
+
+        int n = 0;
+        void Apply(IEnumerable<TMP_Text> texts)
+        {
+            foreach (var t in texts)
+            {
+                var e = Classify(t, byMat, fontOnly);
+                if (e == null || !allowed.Contains(e)) continue;
+
+                // Font and material are always switched together: TMP resets a material whose atlas
+                // doesn't match the font, so a half-migrated component would lose its preset.
+                var so = new SerializedObject(t);
+                var fontProp = so.FindProperty("m_fontAsset");
+                var matProp = so.FindProperty("m_sharedMaterial");
+                if (fontProp.objectReferenceValue == sourceFont) fontProp.objectReferenceValue = targetFont;
+                matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
+                so.ApplyModifiedPropertiesWithoutUndo();
+                n++;
+            }
+        }
+
+        if (isScene)
+        {
+            var scene = EditorSceneManager.OpenScene(file, OpenSceneMode.Single);
+            Apply(scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true)));
+            if (n > 0) EditorSceneManager.SaveScene(scene);
+        }
+        else
+        {
+            var root = PrefabUtility.LoadPrefabContents(file);
+            Apply(root.GetComponentsInChildren<TMP_Text>(true));
+            if (n > 0) PrefabUtility.SaveAsPrefabAsset(root, file);
+            PrefabUtility.UnloadPrefabContents(root);
+        }
+        Log($"{file}: {n} components");
+    }
+
+    Material GetOrCreatePreset(Entry e)
+    {
+        if (e.preset != null) return e.preset;
+        var src = e.source;
+
+        string newName = src == sourceFont.material
+            ? targetFont.name + nameSuffix + "_FromSourceDefault"
+            : src.name.Contains(sourceFont.name)
                 ? src.name.Replace(sourceFont.name, targetFont.name + nameSuffix)
                 : targetFont.name + nameSuffix + "_" + src.name;
-            string path = AssetDatabase.GenerateUniqueAssetPath($"{outputFolder}/{Sanitize(newName)}.mat");
+        string path = AssetDatabase.GenerateUniqueAssetPath($"{outputFolder}/{Sanitize(newName)}.mat");
 
-            var m = new Material(src) { name = Path.GetFileNameWithoutExtension(path) };
-            CopyAtlasProps(targetFont.material, m);
-            m.SetTexture(ShaderUtilities.ID_MainTex, targetFont.atlasTexture);
+        var m = new Material(src) { name = Path.GetFileNameWithoutExtension(path) };
+        CopyAtlasProps(targetFont.material, m);
+        m.SetTexture(ShaderUtilities.ID_MainTex, targetFont.atlasTexture);
 
-            if (applyUnderlay)
-            {
-                bool hasUnderlay = src.IsKeywordEnabled(ShaderUtilities.Keyword_Underlay) || src.IsKeywordEnabled("UNDERLAY_INNER");
-                if (!m.HasProperty(ShaderUtilities.ID_UnderlayColor))
-                    log.AppendLine($"  WARNING {src.name}: shader '{src.shader.name}' has no underlay. Not added.");
-                else if (hasUnderlay && !overwriteExistingUnderlay)
-                    log.AppendLine($"  NOTE {src.name}: has its own underlay, kept.");
-                else
-                    CopyUnderlay(underlayReference, m);
-            }
-
-            ShaderUtilities.UpdateShaderRatios(m);
-            log.AppendLine($"  {src.name}  ->  {path}");
-
-            if (apply) AssetDatabase.CreateAsset(m, path);
-            map[src] = m;
-        }
-        if (apply) AssetDatabase.SaveAssets();
-
-        // 3. Prefabs.
-        int changed = 0;
-        log.AppendLine("\nPrefabs:");
-        foreach (var guid in AssetDatabase.FindAssets("t:Prefab", new[] { "Assets" }))
+        if (applyUnderlay)
         {
-            string path = AssetDatabase.GUIDToAssetPath(guid);
-            if (!path.EndsWith(".prefab")) continue;
-            var root = PrefabUtility.LoadPrefabContents(path);
-            int n = Process(root.GetComponentsInChildren<TMP_Text>(true), map, sourceMats, path, apply, log);
-            if (n > 0 && apply) PrefabUtility.SaveAsPrefabAsset(root, path);
-            PrefabUtility.UnloadPrefabContents(root);
-            changed += n;
+            bool hasUnderlay = src.IsKeywordEnabled(ShaderUtilities.Keyword_Underlay) || src.IsKeywordEnabled("UNDERLAY_INNER");
+            if (!m.HasProperty(ShaderUtilities.ID_UnderlayColor))
+                Log($"WARNING {src.name}: shader '{src.shader.name}' has no underlay. Not added.");
+            else if (hasUnderlay && !overwriteExistingUnderlay)
+                Log($"NOTE {src.name}: has its own underlay, kept.");
+            else
+                CopyUnderlay(underlayReference, m);
         }
+        ShaderUtilities.UpdateShaderRatios(m);
 
-        // 4. Scenes.
-        if (includeScenes)
-        {
-            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) { log.AppendLine("Cancelled before scenes."); Finish(log); return; }
-            var setup = EditorSceneManager.GetSceneManagerSetup();
-            log.AppendLine("\nScenes:");
-            foreach (var guid in AssetDatabase.FindAssets("t:Scene", new[] { "Assets" }))
-            {
-                string path = AssetDatabase.GUIDToAssetPath(guid);
-                var scene = EditorSceneManager.OpenScene(path, OpenSceneMode.Single);
-                var texts = scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true));
-                int n = Process(texts, map, sourceMats, path, apply, log);
-                if (n > 0 && apply) EditorSceneManager.SaveScene(scene);
-                changed += n;
-            }
-            if (setup.Length > 0) EditorSceneManager.RestoreSceneManagerSetup(setup);
-        }
-        log.AppendLine($"\n{(apply ? "Changed" : "Would change")} {changed} TMP components.");
+        AssetDatabase.CreateAsset(m, path);
+        var importer = AssetImporter.GetAtPath(path);
+        importer.userData = Tag + e.sourceId;
+        importer.SaveAndReimport();
 
-        // 5. Other references (needs Force Text serialization).
-        var sourceGuids = new HashSet<string> { AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(sourceFont)) };
+        e.preset = AssetDatabase.LoadAssetAtPath<Material>(path);
+        Log($"Created {path}");
+        return e.preset;
+    }
+
+    // ---------------------------------------------------------------- Leftovers
+
+    void FindLeftovers()
+    {
+        if (sourceMats.Count == 0) Scan();
+        var guids = new HashSet<string> { AssetDatabase.AssetPathToGUID(AssetDatabase.GetAssetPath(sourceFont)) };
         foreach (var m in sourceMats)
         {
             string p = AssetDatabase.GetAssetPath(m);
-            if (p.EndsWith(".mat")) sourceGuids.Add(AssetDatabase.AssetPathToGUID(p));
+            if (p.EndsWith(".mat")) guids.Add(AssetDatabase.AssetPathToGUID(p));
         }
-        var skipFiles = new HashSet<string>(sourceMats.Select(AssetDatabase.GetAssetPath)) { AssetDatabase.GetAssetPath(sourceFont) };
-        string[] exts = apply
-            ? new[] { ".prefab", ".unity", ".asset", ".mat", ".playable", ".controller" }
-            : new[] { ".asset", ".mat", ".playable", ".controller" }; // dry run: prefabs/scenes still reference, so skip them
-        log.AppendLine(apply ? "\nFiles still referencing the source font/presets:" : "\nNon-prefab/scene files referencing the source font/presets:");
+        var skip = new HashSet<string>(sourceMats.Select(AssetDatabase.GetAssetPath)) { AssetDatabase.GetAssetPath(sourceFont) };
+        string[] exts = { ".prefab", ".unity", ".asset", ".mat", ".playable", ".controller" };
+
+        Log("Files still referencing the source font/presets (needs Force Text serialization):");
+        int found = 0;
         foreach (var file in Directory.EnumerateFiles("Assets", "*.*", SearchOption.AllDirectories))
         {
             string f = file.Replace('\\', '/');
-            if (!exts.Any(f.EndsWith) || skipFiles.Contains(f)) continue;
+            if (!exts.Any(f.EndsWith) || skip.Contains(f)) continue;
             string text;
             try { text = File.ReadAllText(f); } catch { continue; }
-            if (sourceGuids.Any(text.Contains)) log.AppendLine("  " + f);
+            if (guids.Any(text.Contains)) { Log("  " + f); found++; }
         }
-        log.AppendLine("Also search code for address/path strings that load the source font or presets.");
-
-        Finish(log);
+        Log(found == 0 ? "  none. Also search code for address/path strings." : "Also search code for address/path strings.");
     }
 
-    int Process(IEnumerable<TMP_Text> texts, Dictionary<Material, Material> map, HashSet<Material> sourceMats,
-                string context, bool apply, StringBuilder log)
+    // ---------------------------------------------------------------- Helpers
+
+    static string[] PrefabPaths() => AssetDatabase.FindAssets("t:Prefab", new[] { "Assets" })
+        .Select(AssetDatabase.GUIDToAssetPath).Where(p => p.EndsWith(".prefab")).ToArray();
+
+    void ForEachScene(string title, Func<string, IEnumerable<TMP_Text>, bool> action)
     {
-        int count = 0;
-        foreach (var t in texts)
+        if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+        var setup = EditorSceneManager.GetSceneManagerSetup();
+        var scenes = AssetDatabase.FindAssets("t:Scene", new[] { "Assets" }).Select(AssetDatabase.GUIDToAssetPath).ToArray();
+        for (int i = 0; i < scenes.Length; i++)
         {
-            var so = new SerializedObject(t);
-            var fontProp = so.FindProperty("m_fontAsset");
-            var matProp = so.FindProperty("m_sharedMaterial");
-            bool isInstance = PrefabUtility.IsPartOfPrefabInstance(t);
-            bool touched = false;
-
-            // Values inherited from a nested prefab are fixed in that prefab's own asset, so skip them here.
-            if (fontProp.objectReferenceValue == sourceFont && (!isInstance || fontProp.prefabOverride))
-            {
-                fontProp.objectReferenceValue = targetFont;
-                touched = true;
-            }
-            if (matProp.objectReferenceValue is Material mat && sourceMats.Contains(mat) && (!isInstance || matProp.prefabOverride))
-            {
-                matProp.objectReferenceValue = map[mat];
-                touched = true;
-            }
-
-            if (!touched) continue;
-            count++;
-            log.AppendLine($"  {context} :: {HierarchyPath(t.transform)}");
-            if (apply) so.ApplyModifiedPropertiesWithoutUndo();
+            if (EditorUtility.DisplayCancelableProgressBar(title, scenes[i], (float)i / scenes.Length)) break;
+            var scene = EditorSceneManager.OpenScene(scenes[i], OpenSceneMode.Single);
+            action(scenes[i], scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true)).ToList());
         }
-        return count;
+        EditorUtility.ClearProgressBar();
+        if (setup.Length > 0) EditorSceneManager.RestoreSceneManagerSetup(setup);
     }
 
     // Atlas-dependent SDF values must come from the target font.
@@ -271,9 +446,7 @@ public class TmpFontAssetMigrator : EditorWindow
     {
         dst.DisableKeyword(ShaderUtilities.Keyword_Underlay);
         dst.DisableKeyword("UNDERLAY_INNER");
-        if (src.IsKeywordEnabled("UNDERLAY_INNER")) dst.EnableKeyword("UNDERLAY_INNER");
-        else dst.EnableKeyword(ShaderUtilities.Keyword_Underlay);
-
+        dst.EnableKeyword(src.IsKeywordEnabled("UNDERLAY_INNER") ? "UNDERLAY_INNER" : ShaderUtilities.Keyword_Underlay);
         if (src.HasProperty(ShaderUtilities.ID_UnderlayColor) && dst.HasProperty(ShaderUtilities.ID_UnderlayColor))
             dst.SetColor(ShaderUtilities.ID_UnderlayColor, src.GetColor(ShaderUtilities.ID_UnderlayColor));
         CopyFloat(src, dst, ShaderUtilities.ID_UnderlayOffsetX);
@@ -297,13 +470,10 @@ public class TmpFontAssetMigrator : EditorWindow
 
     static string Sanitize(string name) => string.Concat(name.Split(Path.GetInvalidFileNameChars()));
 
-    void Finish(StringBuilder log)
+    void Log(string line)
     {
-        lastLog = log.ToString();
-        string file = "Temp/TmpFontAssetMigrator.log";
-        File.WriteAllText(file, lastLog);
-        Debug.Log($"TMP Font Asset Migrator finished. Full log: {Path.GetFullPath(file)}\n{lastLog}");
-        AssetDatabase.Refresh();
+        log.AppendLine(line);
+        Repaint();
     }
 }
 #endif

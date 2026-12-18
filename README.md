@@ -6,24 +6,25 @@ Unity editor tool that moves TextMeshPro text from one font asset to another and
 
 Copy the `Editor` folder into your project's `Assets`. Open it from **Tools > TextMeshPro > Font Asset Migrator**.
 
-## What it does
-
-1. Finds every material on the source font's atlas (default material plus presets).
-2. Creates a matching preset on the target font's atlas, keeping face, outline, glow and underlay settings. The source font's own default material is copied too, as `<target>_FromSourceDefault`, so texts using it keep their look.
-3. Optionally applies an underlay from a reference material. Use this when the source font had a shadow baked into its atlas.
-4. Repoints every TMP_Text in prefabs and scenes to the target font and matching preset. Values inherited from nested prefabs are left for the source prefab, so no new overrides are created.
-5. Lists other files that still reference the source font or presets, such as Addressables groups and ScriptableObjects.
-
 ## Use
 
-1. If adding a shadow, make one material on the target font with Underlay tuned how you want it.
-2. Set source font, target font and options.
-3. Click **Dry run** and read the log (also written to `Temp/TmpFontAssetMigrator.log`).
-4. Commit, then click **Migrate**.
+1. Set **Source font** (the one you're getting rid of) and **Target font** (the one you keep).
+2. Click **Scan**. The list shows every material on the source atlas, and under each one the prefabs and scenes using it, with the objects inside.
+3. Migrate as much or as little as you want:
+   - **Create preset** makes the new material on the target atlas without touching any text, so you can check it first.
+   - **Migrate** on a file row migrates just that file for that material.
+   - **Migrate** on a material row migrates every file using it.
+   - **Migrate all** does everything.
+4. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.
 
-## Notes
+Commit before migrating.
 
-- If the two fonts differ in padding or point size, outline, glow and underlay widths may render differently. The log warns about this.
-- Existing files are never overwritten. Name clashes get a unique name.
-- The leftover reference scan needs Force Text asset serialization.
-- Code that loads fonts or materials by address or path is not checked.
+## Details
+
+- New presets copy everything from the source material (face, outline, glow, underlay) and take the atlas-specific values from the target font. The source font's own default material is copied as `<target>_FromSourceDefault`.
+- New presets are tagged in their import settings with the material they came from. Re-scanning or reopening Unity reuses them instead of making duplicates.
+- Font and material are always switched together on each text component, since TMP resets a material whose atlas doesn't match the font.
+- Values inherited from a nested prefab are left for that prefab's own file, so no new overrides are created.
+- **Apply underlay** is only for adding a shadow that no material has, such as one baked into the source atlas. Existing underlays come across without it.
+- If the fonts differ in padding or point size, outline, glow and underlay widths may render differently. The log warns about this.
+- The leftover scan needs Force Text asset serialization. Code that loads fonts or materials by address or path is not checked.
