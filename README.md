@@ -9,15 +9,16 @@ Copy the `Editor` folder into your project's `Assets`. Open it from **Tools > Te
 ## Use
 
 1. Set **Source font** (the one you're getting rid of) and **Target font** (the one you keep).
-2. Click **Scan**. The list shows every material on the source atlas, and under each one the prefabs and scenes using it, with the objects inside.
-3. Migrate as much or as little as you want:
+2. To do just a few texts: select them (or a parent) in the Hierarchy, in a scene or Prefab Mode, and click **Migrate selected objects**. It changes them in place, is undoable with Ctrl+Z, and doesn't save, so save the scene or prefab yourself. On a prefab instance the change is saved as an override, so for prefabs it's cleaner to open the prefab in Prefab Mode and do it there.
+3. Click **Scan**. The list shows every material on the source atlas, and under each one the prefabs and scenes using it, with the objects inside.
+4. Migrate as much or as little as you want:
    - **Create preset** makes the new material on the target atlas without touching any text, so you can check it first.
    - **Migrate** on a file row migrates just that file for that material.
    - **Migrate** on a material row migrates every file using it.
    - Tick files (or a material to tick all its files) and click **Migrate selected**.
    - **Migrate all** does everything.
-4. Click **Check presets** to compare each preset with its source as it will look on screen (see below).
-5. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.
+5. Click **Check presets** to compare each preset with its source as it will look on screen (see below).
+6. Click **Find leftover references** to list other files still pointing at the source font or presets, such as Addressables groups, ScriptableObjects and fallback tables.
 
 Commit before migrating.
 

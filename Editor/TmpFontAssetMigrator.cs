@@ -68,6 +68,8 @@ public class TmpFontAssetMigrator : EditorWindow
     Vector2 listScroll, logScroll;
     readonly StringBuilder log = new StringBuilder();
 
+    void OnSelectionChange() => Repaint();
+
     [MenuItem("Tools/TextMeshPro/Font Asset Migrator")]
     static void Open() => GetWindow<TmpFontAssetMigrator>("TMP Font Migrator");
 
@@ -126,6 +128,8 @@ public class TmpFontAssetMigrator : EditorWindow
         using (new EditorGUILayout.HorizontalScope())
         {
             if (GUILayout.Button("Scan")) Scan();
+            using (new EditorGUI.DisabledScope(Selection.gameObjects.Length == 0))
+                if (GUILayout.Button("Migrate selected objects")) MigrateSelectedObjects();
             using (new EditorGUI.DisabledScope(!scanned || entries.Count == 0))
                 if (GUILayout.Button("Migrate all") &&
                     EditorUtility.DisplayDialog("Migrate all", "Rewrites every listed prefab/scene. Commit first.", "Migrate", "Cancel"))
@@ -239,34 +243,7 @@ public class TmpFontAssetMigrator : EditorWindow
             Log($"WARNING: padding {sourceFont.atlasPadding} vs {targetFont.atlasPadding}, point size {sourceFont.faceInfo.pointSize} vs {targetFont.faceInfo.pointSize}. " +
                 "Outline/dilate/glow/underlay widths may render thicker or thinner. Check each preset.");
 
-        // Source materials, plus presets this tool already made (found by their import tag).
-        sourceMats.Clear();
-        var existingPresets = new Dictionary<string, Material>();
-        if (sourceFont.material != null) sourceMats.Add(sourceFont.material);
-        foreach (var guid in AssetDatabase.FindAssets("t:Material", new[] { "Assets" }))
-        {
-            string p = AssetDatabase.GUIDToAssetPath(guid);
-            if (p.EndsWith(".mat"))
-            {
-                var importer = AssetImporter.GetAtPath(p);
-                if (importer != null && importer.userData.StartsWith(Tag))
-                    existingPresets[importer.userData.Substring(Tag.Length)] = AssetDatabase.LoadAssetAtPath<Material>(p);
-            }
-            foreach (var m in AssetDatabase.LoadAllAssetsAtPath(p).OfType<Material>())
-                if (m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceFont.atlasTexture)
-                    sourceMats.Add(m);
-        }
-
-        var byMat = new Dictionary<Material, Entry>();
-        entries = new List<Entry>();
-        foreach (var m in sourceMats.OrderBy(m => m.name))
-        {
-            string id = GlobalObjectId.GetGlobalObjectIdSlow(m).ToString();
-            existingPresets.TryGetValue(id, out var preset);
-            var e = new Entry { source = m, sourceId = id, preset = preset };
-            byMat[m] = e;
-            entries.Add(e);
-        }
+        var byMat = FindSourceMaterials();
         var fontOnly = new Entry();
 
         void Collect(string file, bool isScene, IEnumerable<TMP_Text> texts)
@@ -298,16 +275,52 @@ public class TmpFontAssetMigrator : EditorWindow
         Log($"Found {sourceMats.Count} materials, {entries.Sum(e => e.usages.Sum(u => u.objects.Count))} text components.");
     }
 
+    // Finds every material on the source atlas and any presets this tool already made for them
+    // (tagged in their import settings). Rebuilds the entry list, without usages.
+    Dictionary<Material, Entry> FindSourceMaterials()
+    {
+        ShaderUtilities.GetShaderPropertyIDs();
+        // Source materials, plus presets this tool already made (found by their import tag).
+        sourceMats.Clear();
+        var existingPresets = new Dictionary<string, Material>();
+        if (sourceFont.material != null) sourceMats.Add(sourceFont.material);
+        foreach (var guid in AssetDatabase.FindAssets("t:Material", new[] { "Assets" }))
+        {
+            string p = AssetDatabase.GUIDToAssetPath(guid);
+            if (p.EndsWith(".mat"))
+            {
+                var importer = AssetImporter.GetAtPath(p);
+                if (importer != null && importer.userData.StartsWith(Tag))
+                    existingPresets[importer.userData.Substring(Tag.Length)] = AssetDatabase.LoadAssetAtPath<Material>(p);
+            }
+            foreach (var m in AssetDatabase.LoadAllAssetsAtPath(p).OfType<Material>())
+                if (m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceFont.atlasTexture)
+                    sourceMats.Add(m);
+        }
+
+        var byMat = new Dictionary<Material, Entry>();
+        entries = new List<Entry>();
+        foreach (var m in sourceMats.OrderBy(m => m.name))
+        {
+            string id = GlobalObjectId.GetGlobalObjectIdSlow(m).ToString();
+            existingPresets.TryGetValue(id, out var preset);
+            var e = new Entry { source = m, sourceId = id, preset = preset };
+            byMat[m] = e;
+            entries.Add(e);
+        }
+        return byMat;
+    }
+
     // Which entry a text component belongs to, or null if it doesn't need migrating here.
     // Values inherited from a nested prefab are skipped: they get fixed in that prefab's own file.
-    Entry Classify(TMP_Text t, Dictionary<Material, Entry> byMat, Entry fontOnly)
+    Entry Classify(TMP_Text t, Dictionary<Material, Entry> byMat, Entry fontOnly, bool ignoreOwnership = false)
     {
         var so = new SerializedObject(t);
         var fontProp = so.FindProperty("m_fontAsset");
         var matProp = so.FindProperty("m_sharedMaterial");
         bool isInstance = PrefabUtility.IsPartOfPrefabInstance(t);
-        bool ownsFont = !isInstance || fontProp.prefabOverride;
-        bool ownsMat = !isInstance || matProp.prefabOverride;
+        bool ownsFont = ignoreOwnership || !isInstance || fontProp.prefabOverride;
+        bool ownsMat = ignoreOwnership || !isInstance || matProp.prefabOverride;
 
         var mat = matProp.objectReferenceValue as Material;
         if (mat != null && ownsMat && byMat.TryGetValue(mat, out var e)) return e;
@@ -333,6 +346,73 @@ public class TmpFontAssetMigrator : EditorWindow
         if (setup.Length > 0 && files.Any(u => u.isScene)) EditorSceneManager.RestoreSceneManagerSetup(setup);
         foreach (var e in entries) e.usages.Clear();
         Log("Migrated all. Run 'Find leftover references' next.");
+    }
+
+    // Font and material are always switched together: TMP resets a material whose atlas
+    // doesn't match the font, so a half-migrated component would lose its preset.
+    void MigrateComponent(TMP_Text t, Entry e, string where, bool withUndo)
+    {
+        if (withUndo) Undo.RecordObject(t, "Migrate TMP font");
+        var so = new SerializedObject(t);
+        var fontProp = so.FindProperty("m_fontAsset");
+        var matProp = so.FindProperty("m_sharedMaterial");
+        bool switchingFont = fontProp.objectReferenceValue == sourceFont;
+        Measure before = switchingFont && fitBounds ? MeasureText(t) : null;
+        if (switchingFont)
+        {
+            fontProp.objectReferenceValue = targetFont;
+            // Only resize when this component's font actually switched here, so nothing gets scaled twice.
+            float r = matchTextSize ? SizeRatio() : 1f;
+            if (!Mathf.Approximately(r, 1f))
+                foreach (var name in new[] { "m_fontSize", "m_fontSizeBase", "m_fontSizeMin", "m_fontSizeMax" })
+                {
+                    var sp = so.FindProperty(name);
+                    if (sp != null) sp.floatValue *= r;
+                }
+        }
+        matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
+        if (withUndo) so.ApplyModifiedProperties(); else so.ApplyModifiedPropertiesWithoutUndo();
+        if (switchingFont && fitBounds) FitToBounds(t, before, where);
+        else if (!switchingFont) Log($"  material only (font comes from a nested prefab): {where}");
+    }
+
+    // Migrates TMP text on the GameObjects selected in the Hierarchy (and their children), in place,
+    // in the open scene or Prefab Mode. Undoable. Doesn't save: save the scene/prefab yourself.
+    void MigrateSelectedObjects()
+    {
+        var texts = Selection.gameObjects
+            .Where(g => g.scene.IsValid()) // Hierarchy objects only, not Project assets
+            .SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true))
+            .Distinct().ToList();
+        if (texts.Count == 0) { Log("No TMP text on the selected objects."); return; }
+
+        var byMat = entries != null && sourceMats.Count > 0
+            ? entries.Where(x => x.source != null).ToDictionary(x => x.source)
+            : FindSourceMaterials();
+        var fontOnly = entries.FirstOrDefault(x => x.source == null) ?? new Entry();
+
+        Undo.SetCurrentGroupName("Migrate TMP font (selection)");
+        int group = Undo.GetCurrentGroup();
+        int n = 0;
+        Log($"Selected objects: {texts.Count} TMP components");
+        foreach (var t in texts)
+        {
+            var e = Classify(t, byMat, fontOnly, ignoreOwnership: true);
+            string where = $"{t.gameObject.scene.name} :: {HierarchyPath(t.transform)}";
+            if (e == null) { Log($"  not on the source font, skipped: {where}"); continue; }
+            if (e.source != null) GetOrCreatePreset(e);
+
+            MigrateComponent(t, e, where, true);
+            if (PrefabUtility.IsPartOfPrefabInstance(t))
+            {
+                PrefabUtility.RecordPrefabInstancePropertyModifications(t);
+                Log("    prefab instance: saved as an override here. Migrate the prefab itself to avoid overrides.");
+            }
+            EditorSceneManager.MarkSceneDirty(t.gameObject.scene);
+            n++;
+        }
+        Undo.CollapseUndoOperations(group);
+        Log($"Migrated {n}. Save the scene/prefab to keep it, or Ctrl+Z to undo. Rescan to refresh the list.");
     }
 
     // Migrates ticked file rows. Each file is opened once for all the materials ticked in it.
@@ -394,28 +474,7 @@ public class TmpFontAssetMigrator : EditorWindow
                 var e = Classify(t, byMat, fontOnly);
                 if (e == null || !allowed.Contains(e)) continue;
 
-                // Font and material are always switched together: TMP resets a material whose atlas
-                // doesn't match the font, so a half-migrated component would lose its preset.
-                var so = new SerializedObject(t);
-                var fontProp = so.FindProperty("m_fontAsset");
-                var matProp = so.FindProperty("m_sharedMaterial");
-                bool switchingFont = fontProp.objectReferenceValue == sourceFont;
-                Measure before = switchingFont && fitBounds ? MeasureText(t) : null;
-                if (switchingFont)
-                {
-                    fontProp.objectReferenceValue = targetFont;
-                    // Only resize when this component's font actually switched here, so nothing gets scaled twice.
-                    float r = matchTextSize ? SizeRatio() : 1f;
-                    if (!Mathf.Approximately(r, 1f))
-                        foreach (var name in new[] { "m_fontSize", "m_fontSizeBase", "m_fontSizeMin", "m_fontSizeMax" })
-                        {
-                            var sp = so.FindProperty(name);
-                            if (sp != null) sp.floatValue *= r;
-                        }
-                }
-                matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
-                so.ApplyModifiedPropertiesWithoutUndo();
-                if (switchingFont && fitBounds) FitToBounds(t, before, $"{file} :: {HierarchyPath(t.transform)}");
+                MigrateComponent(t, e, $"{file} :: {HierarchyPath(t.transform)}", false);
                 n++;
             }
         }
