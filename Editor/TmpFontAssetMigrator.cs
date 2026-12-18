@@ -58,6 +58,8 @@ public class TmpFontAssetMigrator : EditorWindow
     bool scaleEffects = true;
     bool matchTextSize = true;
     bool fitBounds = true;
+    bool keepReference;
+    const string RefPrefix = "[OLD] ";
     bool applyUnderlay;
     Material underlayReference;
     bool overwriteExistingUnderlay;
@@ -99,6 +101,9 @@ public class TmpFontAssetMigrator : EditorWindow
             "Measures each text's rendered bounds with the old font, then after migrating fine-tunes font size " +
             "and shifts the text's margins so it matches. Measures the text saved in the prefab/scene. " +
             "Skips empty and auto-size text. Leaves the RectTransform alone."), fitBounds);
+        keepReference = EditorGUILayout.Toggle(new GUIContent("Leave old copy (selected objects)",
+            "Migrate selected objects also leaves a faded red copy of each text with the old font behind it, " +
+            "so you can compare. Copies are never saved. Remove them with 'Remove old copies'."), keepReference);
         if (sourceFont != null && targetFont != null && sourceFont.material != null && targetFont.material != null)
         {
             ShaderUtilities.GetShaderPropertyIDs();
@@ -136,6 +141,7 @@ public class TmpFontAssetMigrator : EditorWindow
                     MigrateAll();
             using (new EditorGUI.DisabledScope(!scanned || !entries.Any(e => e.preset != null)))
                 if (GUILayout.Button("Rebuild all presets")) foreach (var e in entries) RebuildPreset(e);
+            if (GUILayout.Button("Remove old copies")) RemoveReferenceCopies();
             if (GUILayout.Button("Check presets")) CheckPresets();
             if (GUILayout.Button("Find leftover references")) FindLeftovers();
         }
@@ -413,6 +419,7 @@ public class TmpFontAssetMigrator : EditorWindow
             if (e == null) { Log($"  not on the source font, skipped: {where}"); continue; }
             if (e.source != null) GetOrCreatePreset(e);
 
+            if (keepReference) MakeReferenceCopy(t);
             MigrateComponent(t, e, where, true);
             if (PrefabUtility.IsPartOfPrefabInstance(t))
                 Log("    prefab instance: saved as an override here. Migrate the prefab itself to avoid overrides.");
@@ -421,6 +428,53 @@ public class TmpFontAssetMigrator : EditorWindow
         }
         Undo.CollapseUndoOperations(group);
         Log($"Migrated {n}. Save the scene/prefab to keep it, or Ctrl+Z to undo. Rescan to refresh the list.");
+    }
+
+    // A faded red duplicate of the text, still on the old font, sitting in the same spot.
+    // Never saved, ignored by layout groups, undoable.
+    void MakeReferenceCopy(TMP_Text t)
+    {
+        var copy = Instantiate(t.gameObject, t.transform.parent, false);
+        copy.name = RefPrefix + t.gameObject.name;
+        var ct = copy.transform;
+        ct.localPosition = t.transform.localPosition;
+        ct.localRotation = t.transform.localRotation;
+        ct.localScale = t.transform.localScale;
+        if (ct is RectTransform crt && t.transform is RectTransform rt)
+        {
+            crt.anchorMin = rt.anchorMin; crt.anchorMax = rt.anchorMax;
+            crt.pivot = rt.pivot; crt.sizeDelta = rt.sizeDelta; crt.anchoredPosition = rt.anchoredPosition;
+        }
+        ct.SetSiblingIndex(t.transform.GetSiblingIndex()); // draw behind the original
+
+        // Only keep the text: drop children and anything that could move it or run logic.
+        for (int i = ct.childCount - 1; i >= 0; i--) DestroyImmediate(ct.GetChild(i).gameObject);
+        foreach (var c in copy.GetComponents<Component>())
+            if (!(c is Transform) && !(c is TMP_Text) && !(c is CanvasRenderer) && !(c is MeshRenderer) && !(c is MeshFilter))
+                DestroyImmediate(c);
+        if (copy.GetComponent<RectTransform>() != null)
+            copy.AddComponent<UnityEngine.UI.LayoutElement>().ignoreLayout = true;
+
+        var text = copy.GetComponent<TMP_Text>();
+        text.color = new Color(1f, 0.2f, 0.2f, 0.6f);
+        text.raycastTarget = false;
+
+        foreach (var go in copy.GetComponentsInChildren<Transform>(true))
+            go.gameObject.hideFlags = HideFlags.DontSave;
+        Undo.RegisterCreatedObjectUndo(copy, "Migrate TMP font");
+    }
+
+    void RemoveReferenceCopies()
+    {
+        int n = 0;
+        foreach (var t in Resources.FindObjectsOfTypeAll<TMP_Text>())
+        {
+            if (t == null || !t.gameObject.name.StartsWith(RefPrefix) || (t.gameObject.hideFlags & HideFlags.DontSave) == 0) continue;
+            if (EditorUtility.IsPersistent(t.gameObject)) continue;
+            DestroyImmediate(t.gameObject);
+            n++;
+        }
+        Log($"Removed {n} old copies.");
     }
 
     // Migrates ticked file rows. Each file is opened once for all the materials ticked in it.
@@ -552,32 +606,48 @@ public class TmpFontAssetMigrator : EditorWindow
         float startPos = (after.bounds.center.y - before.bounds.center.y) / h * 100f;
         var did = new List<string>();
 
-        // Height -> font size. Only when wrapping didn't change, otherwise the heights aren't comparable.
-        if (after.lines == before.lines)
+        // Repeat a few times: each pass fixes height with font size, then center with margins.
+        // One pass can leave a little error (rounding, alignment rules), so keep going until it's within 0.5%.
+        float startSize = t.fontSize;
+        Vector4 startMargin = t.margin;
+        bool linesChanged = false;
+        for (int pass = 0; pass < 5; pass++)
         {
-            float s = h / after.bounds.size.y;
-            if (Mathf.Abs(s - 1f) > 0.01f && s > 0.5f && s < 2f)
-            {
-                float old = t.fontSize;
-                t.fontSize *= s;
-                did.Add($"font size {old:0.##} -> {t.fontSize:0.##}");
-                after = MeasureText(t);
-            }
-        }
-        else did.Add($"lines {before.lines} -> {after.lines}, size not fitted");
+            bool changed = false;
 
-        // Center -> margins. Moving both margins of an axis by the same amount shifts the text area
-        // without resizing it, so this works for any alignment.
-        Vector3 d = before.bounds.center - after.bounds.center;
-        if (Mathf.Abs(d.x) > 0.01f || Mathf.Abs(d.y) > 0.01f)
-        {
-            var m = t.margin; // x = left, y = top, z = right, w = bottom
-            m.x += d.x; m.z -= d.x;
-            m.y -= d.y; m.w += d.y;
-            t.margin = m;
-            did.Add($"moved ({d.x:0.##}, {d.y:0.##})");
-            after = MeasureText(t);
+            // Height -> font size, only when wrapping didn't change, otherwise heights aren't comparable.
+            if (after.lines == before.lines)
+            {
+                float s = h / after.bounds.size.y;
+                if (Mathf.Abs(s - 1f) > 0.005f && s > 0.5f && s < 2f)
+                {
+                    t.fontSize *= s;
+                    after = MeasureText(t);
+                    changed = true;
+                }
+            }
+            else linesChanged = true;
+
+            // Center -> margins. Moving both margins of an axis by the same amount shifts the text area
+            // without resizing it, so this works for any alignment.
+            Vector3 d = before.bounds.center - after.bounds.center;
+            if (Mathf.Abs(d.x) > h * 0.005f || Mathf.Abs(d.y) > h * 0.005f)
+            {
+                var m = t.margin; // x = left, y = top, z = right, w = bottom
+                m.x += d.x; m.z -= d.x;
+                m.y -= d.y; m.w += d.y;
+                t.margin = m;
+                after = MeasureText(t);
+                changed = true;
+            }
+
+            if (!changed) break;
         }
+        if (!Mathf.Approximately(startSize, t.fontSize)) did.Add($"font size {startSize:0.##} -> {t.fontSize:0.##}");
+        if (startMargin != t.margin)
+            did.Add($"margins (L,T,R,B) ({startMargin.x:0.#}, {startMargin.y:0.#}, {startMargin.z:0.#}, {startMargin.w:0.#}) -> " +
+                    $"({t.margin.x:0.#}, {t.margin.y:0.#}, {t.margin.z:0.#}, {t.margin.w:0.#})");
+        if (linesChanged) did.Add($"lines {before.lines} -> {after.lines}, size not fitted");
 
         float endH = (after.bounds.size.y - h) / h * 100f;
         float endPos = Vector2.Distance(before.bounds.center, after.bounds.center) / h * 100f;
