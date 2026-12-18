@@ -55,6 +55,7 @@ public class TmpFontAssetMigrator : EditorWindow
 
     bool scaleEffects = true;
     bool matchTextSize = true;
+    bool fitBounds = true;
     bool applyUnderlay;
     Material underlayReference;
     bool overwriteExistingUnderlay;
@@ -90,6 +91,10 @@ public class TmpFontAssetMigrator : EditorWindow
         matchTextSize = EditorGUILayout.Toggle(new GUIContent("Match text size",
             "Multiplies font size (and auto-size min/max) on migrated text by the cap height ratio, " +
             "so letters render the same height on the target font."), matchTextSize);
+        fitBounds = EditorGUILayout.Toggle(new GUIContent("Fit to old bounds",
+            "Measures each text's rendered bounds with the old font, then after migrating fine-tunes font size " +
+            "and shifts the text's margins so it matches. Measures the text saved in the prefab/scene. " +
+            "Skips empty and auto-size text. Leaves the RectTransform alone."), fitBounds);
         if (sourceFont != null && targetFont != null && sourceFont.material != null && targetFont.material != null)
         {
             ShaderUtilities.GetShaderPropertyIDs();
@@ -350,7 +355,9 @@ public class TmpFontAssetMigrator : EditorWindow
                 var so = new SerializedObject(t);
                 var fontProp = so.FindProperty("m_fontAsset");
                 var matProp = so.FindProperty("m_sharedMaterial");
-                if (fontProp.objectReferenceValue == sourceFont)
+                bool switchingFont = fontProp.objectReferenceValue == sourceFont;
+                Measure before = switchingFont && fitBounds ? MeasureText(t) : null;
+                if (switchingFont)
                 {
                     fontProp.objectReferenceValue = targetFont;
                     // Only resize when this component's font actually switched here, so nothing gets scaled twice.
@@ -364,6 +371,7 @@ public class TmpFontAssetMigrator : EditorWindow
                 }
                 matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
                 so.ApplyModifiedPropertiesWithoutUndo();
+                if (switchingFont && fitBounds) FitToBounds(t, before, $"{file} :: {HierarchyPath(t.transform)}");
                 n++;
             }
         }
@@ -382,6 +390,69 @@ public class TmpFontAssetMigrator : EditorWindow
             PrefabUtility.UnloadPrefabContents(root);
         }
         Log($"{file}: {n} components");
+    }
+
+    // ---------------------------------------------------------------- Fit to bounds
+
+    class Measure
+    {
+        public Bounds bounds;
+        public int lines;
+    }
+
+    static Measure MeasureText(TMP_Text t)
+    {
+        t.havePropertiesChanged = true;
+        t.ForceMeshUpdate(true, true);
+        return new Measure { bounds = t.textBounds, lines = t.textInfo.lineCount };
+    }
+
+    // Adjusts font size and margins so the text renders where and how big it did with the old font.
+    // Font size handles height; margins move the text inside its own rect, so layout around it is untouched.
+    void FitToBounds(TMP_Text t, Measure before, string where)
+    {
+        if (before == null || string.IsNullOrEmpty(t.text) || before.bounds.size.y < 0.01f)
+            return; // nothing rendered to compare
+        if (t.enableAutoSizing)
+        {
+            Log($"  SKIP fit (auto size): {where}");
+            return;
+        }
+
+        var after = MeasureText(t);
+        if (after.bounds.size.y < 0.01f) { Log($"  SKIP fit (renders empty after): {where}"); return; }
+
+        // Height -> font size. Only when wrapping didn't change, otherwise the heights aren't comparable.
+        if (after.lines == before.lines)
+        {
+            float s = before.bounds.size.y / after.bounds.size.y;
+            if (Mathf.Abs(s - 1f) > 0.01f && s > 0.5f && s < 2f)
+            {
+                t.fontSize *= s;
+                after = MeasureText(t);
+            }
+        }
+        else Log($"  NOTE line count {before.lines} -> {after.lines}, size not fitted: {where}");
+
+        // Center -> margins. Moving both margins of an axis by the same amount shifts the text area
+        // without resizing it, so this works for any alignment.
+        Vector3 d = before.bounds.center - after.bounds.center;
+        if (Mathf.Abs(d.x) > 0.01f || Mathf.Abs(d.y) > 0.01f)
+        {
+            var m = t.margin; // x = left, y = top, z = right, w = bottom
+            m.x += d.x; m.z -= d.x;
+            m.y -= d.y; m.w += d.y;
+            t.margin = m;
+            after = MeasureText(t);
+        }
+
+        // Report anything still noticeably off.
+        float h = before.bounds.size.y;
+        float sizeErr = Mathf.Abs(after.bounds.size.y - h) / h;
+        float posErr = Vector2.Distance(before.bounds.center, after.bounds.center) / h;
+        float widthErr = before.bounds.size.x > 0.01f ? (after.bounds.size.x - before.bounds.size.x) / before.bounds.size.x : 0f;
+        if (sizeErr > 0.02f || posErr > 0.02f || Mathf.Abs(widthErr) > 0.1f)
+            Log($"  CHECK {where}: height {sizeErr * 100f:0.#}% off, center {posErr * 100f:0.#}% of height off, width {widthErr * 100f:+0.#;-0.#}%");
     }
 
     Material GetOrCreatePreset(Entry e)
