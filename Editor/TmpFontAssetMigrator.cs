@@ -219,6 +219,8 @@ public class TmpFontAssetMigrator : EditorWindow
     {
         if (sourceFont == null || targetFont == null) return "Assign a source and target font.";
         if (sourceFont == targetFont) return "Source and target must differ.";
+        if (sourceFont.material == null || sourceFont.atlasTexture == null) return "Source font has no material or atlas.";
+        if (targetFont.material == null || targetFont.atlasTexture == null) return "Target font has no material or atlas.";
         if (!AssetDatabase.IsValidFolder(outputFolder)) return "Output folder doesn't exist.";
         if (applyUnderlay)
         {
@@ -262,9 +264,14 @@ public class TmpFontAssetMigrator : EditorWindow
         for (int i = 0; i < prefabs.Length; i++)
         {
             if (EditorUtility.DisplayCancelableProgressBar("Scanning prefabs", prefabs[i], (float)i / prefabs.Length)) break;
-            var root = PrefabUtility.LoadPrefabContents(prefabs[i]);
-            Collect(prefabs[i], false, root.GetComponentsInChildren<TMP_Text>(true));
-            PrefabUtility.UnloadPrefabContents(root);
+            GameObject root = null;
+            try
+            {
+                root = PrefabUtility.LoadPrefabContents(prefabs[i]);
+                Collect(prefabs[i], false, root.GetComponentsInChildren<TMP_Text>(true).Where(t => t != null));
+            }
+            catch (Exception ex) { Log($"ERROR scanning {prefabs[i]}: {ex}"); }
+            finally { if (root != null) PrefabUtility.UnloadPrefabContents(root); }
         }
         EditorUtility.ClearProgressBar();
 
@@ -290,11 +297,11 @@ public class TmpFontAssetMigrator : EditorWindow
             if (p.EndsWith(".mat"))
             {
                 var importer = AssetImporter.GetAtPath(p);
-                if (importer != null && importer.userData.StartsWith(Tag))
+                if (importer != null && importer.userData != null && importer.userData.StartsWith(Tag))
                     existingPresets[importer.userData.Substring(Tag.Length)] = AssetDatabase.LoadAssetAtPath<Material>(p);
             }
             foreach (var m in AssetDatabase.LoadAllAssetsAtPath(p).OfType<Material>())
-                if (m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceFont.atlasTexture)
+                if (m != null && m.shader != null && m.HasProperty(ShaderUtilities.ID_MainTex) && m.GetTexture(ShaderUtilities.ID_MainTex) == sourceFont.atlasTexture)
                     sourceMats.Add(m);
         }
 
@@ -318,6 +325,7 @@ public class TmpFontAssetMigrator : EditorWindow
         var so = new SerializedObject(t);
         var fontProp = so.FindProperty("m_fontAsset");
         var matProp = so.FindProperty("m_sharedMaterial");
+        if (fontProp == null || matProp == null) return null;
         bool isInstance = PrefabUtility.IsPartOfPrefabInstance(t);
         bool ownsFont = ignoreOwnership || !isInstance || fontProp.prefabOverride;
         bool ownsMat = ignoreOwnership || !isInstance || matProp.prefabOverride;
@@ -822,8 +830,12 @@ public class TmpFontAssetMigrator : EditorWindow
         for (int i = 0; i < scenes.Length; i++)
         {
             if (EditorUtility.DisplayCancelableProgressBar(title, scenes[i], (float)i / scenes.Length)) break;
-            var scene = EditorSceneManager.OpenScene(scenes[i], OpenSceneMode.Single);
-            action(scenes[i], scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true)).ToList());
+            try
+            {
+                var scene = EditorSceneManager.OpenScene(scenes[i], OpenSceneMode.Single);
+                action(scenes[i], scene.GetRootGameObjects().SelectMany(g => g.GetComponentsInChildren<TMP_Text>(true)).Where(t => t != null).ToList());
+            }
+            catch (Exception ex) { Log($"ERROR scanning {scenes[i]}: {ex}"); }
         }
         EditorUtility.ClearProgressBar();
         if (setup.Length > 0) EditorSceneManager.RestoreSceneManagerSetup(setup);
