@@ -361,27 +361,30 @@ public class TmpFontAssetMigrator : EditorWindow
     void MigrateComponent(TMP_Text t, Entry e, string where, bool withUndo)
     {
         if (withUndo) Undo.RecordObject(t, "Migrate TMP font");
-        var so = new SerializedObject(t);
-        var fontProp = so.FindProperty("m_fontAsset");
-        var matProp = so.FindProperty("m_sharedMaterial");
-        bool switchingFont = fontProp.objectReferenceValue == sourceFont;
+
+        // Uses TMP's own setters (not SerializedObject) so TMP reloads the font and material right away.
+        // Otherwise it can keep stale font data and measure the text wrong.
+        bool switchingFont = t.font == sourceFont;
         Measure before = switchingFont && fitBounds ? MeasureText(t) : null;
         if (switchingFont)
         {
-            fontProp.objectReferenceValue = targetFont;
+            t.font = targetFont;
             // Only resize when this component's font actually switched here, so nothing gets scaled twice.
             float r = matchTextSize ? SizeRatio() : 1f;
             if (!Mathf.Approximately(r, 1f))
-                foreach (var name in new[] { "m_fontSize", "m_fontSizeBase", "m_fontSizeMin", "m_fontSizeMax" })
-                {
-                    var sp = so.FindProperty(name);
-                    if (sp != null) sp.floatValue *= r;
-                }
+            {
+                t.fontSize *= r; // also sets the base size
+                t.fontSizeMin *= r;
+                t.fontSizeMax *= r;
+            }
         }
-        matProp.objectReferenceValue = e.source != null ? e.preset : targetFont.material;
-        if (withUndo) so.ApplyModifiedProperties(); else so.ApplyModifiedPropertiesWithoutUndo();
+        t.fontSharedMaterial = e.source != null ? e.preset : targetFont.material;
+
         if (switchingFont && fitBounds) FitToBounds(t, before, where);
         else if (!switchingFont) Log($"  material only (font comes from a nested prefab): {where}");
+
+        if (PrefabUtility.IsPartOfPrefabInstance(t)) PrefabUtility.RecordPrefabInstancePropertyModifications(t);
+        EditorUtility.SetDirty(t);
     }
 
     // Migrates TMP text on the GameObjects selected in the Hierarchy (and their children), in place,
@@ -412,10 +415,7 @@ public class TmpFontAssetMigrator : EditorWindow
 
             MigrateComponent(t, e, where, true);
             if (PrefabUtility.IsPartOfPrefabInstance(t))
-            {
-                PrefabUtility.RecordPrefabInstancePropertyModifications(t);
                 Log("    prefab instance: saved as an override here. Migrate the prefab itself to avoid overrides.");
-            }
             EditorSceneManager.MarkSceneDirty(t.gameObject.scene);
             n++;
         }
@@ -545,6 +545,8 @@ public class TmpFontAssetMigrator : EditorWindow
         var after = MeasureText(t);
         if (after.bounds.size.y < 0.01f) { Log($"  fit skipped, new font rendered nothing to measure: {where}"); return; }
 
+        Vector3 after0 = after.bounds.size;
+        int after0Lines = after.lines;
         float h = before.bounds.size.y;
         float startH = (after.bounds.size.y - h) / h * 100f;
         float startPos = (after.bounds.center.y - before.bounds.center.y) / h * 100f;
@@ -583,6 +585,7 @@ public class TmpFontAssetMigrator : EditorWindow
         bool check = Mathf.Abs(endH) > 2f || endPos > 2f || Mathf.Abs(widthErr) > 10f;
 
         Log($"  {(check ? "CHECK" : "fit")} {where}\n" +
+            $"      old bounds {before.bounds.size.x:0.#} x {before.bounds.size.y:0.#}, {before.lines} lines; new {after0.x:0.#} x {after0.y:0.#}, {after0Lines} lines\n" +
             $"      before fit: height {startH:+0.#;-0.#;0}%, vertical {startPos:+0.#;-0.#;0}% of height\n" +
             $"      {(did.Count > 0 ? string.Join(", ", did) : "no change needed")}\n" +
             $"      result: height {endH:+0.#;-0.#;0}%, center off {endPos:0.#}%, width {widthErr:+0.#;-0.#;0}%");
