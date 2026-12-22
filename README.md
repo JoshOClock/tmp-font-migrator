@@ -35,3 +35,36 @@ Commit before migrating.
 - **Check presets** reports font metric differences (cap height, ascent, descent, line height, after size matching) and, for each preset, any keyword, color or on-screen effect size that differs from its source by more than 2%. On-screen size accounts for padding, point size, face scale, text size change and TMP's scale ratios. A difference usually means a value was clamped or TMP's scale ratio shrank an effect because it overflowed the padding.
 - **Rebuild** (per material) and **Rebuild all presets** regenerate presets already created, in place, keeping their GUIDs so migrated text keeps pointing at them. Use after changing options.
 - The leftover scan needs Force Text asset serialization. Code that loads fonts or materials by address or path is not checked.
+
+---
+
+# Share Font Atlas
+
+Separate tool in the same folder, at **Tools > TextMeshPro > Share Font Atlas**.
+
+Use it when you have duplicate font assets made from the same font that only differ in Face Info (descent, line height and so on). Each duplicate normally carries its own atlas texture. This tool makes the duplicates ("variants") use the base font's atlas instead, so the texture is stored once.
+
+For each variant it:
+
+1. Copies the base font's glyph table, character table, kerning and atlas settings.
+2. Points the variant at the base atlas and removes the variant's own atlas texture from its asset file.
+3. Keeps the variant's own Face Info, rescaled to the base font's sampling point size.
+4. Repoints every material that used the variant's old atlas to the base atlas, in place.
+
+Font assets and materials keep their GUIDs, so prefabs, scenes and text components don't change, and text using a variant keeps its metrics.
+
+## Use
+
+1. Set the **Base font**. It must be Static.
+2. Add the variants (select them in the Project window and click **Add selected fonts**).
+3. If a variant's atlas had an effect baked in, such as a drop shadow, tick **Add underlay** and pick a reference material on the base atlas with the underlay tuned.
+4. Click **Dry run**. The log shows Face Info differences kept, atlas textures removed, materials repointed, effect scaling, and any characters the variant has that the base doesn't (those would render as missing).
+5. Commit, then click **Sync**.
+
+Run **Sync** again after regenerating the base font so the variants pick up the new glyph tables.
+
+## Notes
+
+- **Scale effects to match** rescales outline, dilate, softness, underlay and glow on repointed materials when the base atlas has a different padding or sampling point size. Values past TMP's limits are clamped and logged; that means the base font needs more padding.
+- Once shared, a variant's presets use the same atlas as the base font's, so TMP's Material Preset dropdown shows them for both.
+- Atlas memory only drops if nothing else still references the removed textures. Check in the Profiler or a build.
